@@ -1317,12 +1317,21 @@ fn has_devcontainer(checkout: &Path) -> bool {
 /// The oldest `dl` whose command line this binary actually speaks.
 ///
 /// Raised whenever `wf` starts calling something an older `dl` does not have,
-/// and that is not hypothetical: [`prewarm`] fires `dl <workspace> up`, and
-/// `up` arrived in devlaunch **0.0.24**. Before this floor existed, a machine
-/// with everything up to date ran `wf` against the released `dl` 0.0.23,
-/// satisfied every condition [`Isolation::detect`] tested, and then failed
-/// inside the prewarm on an argument that release had never heard of — the one
-/// failure mode a PATH lookup cannot see, because the name was there.
+/// or reads differently. Two releases have set it:
+///
+/// - **0.0.24** brought `up`, which [`prewarm`] fires. Before this floor
+///   existed, a machine with everything up to date ran `wf` against the
+///   released `dl` 0.0.23, satisfied every condition [`Isolation::detect`]
+///   tested, and then failed inside the prewarm on an argument that release had
+///   never heard of — the one failure mode a PATH lookup cannot see, because
+///   the name was there.
+/// - **0.37.0** reads the words after `--` as an argv. Before it, `dl` joined
+///   them with spaces and gave the result to a shell, so `wf` sent one quoted
+///   string; from it, that string is the name of a program nobody has, and the
+///   launch exits 127. No spelling means the same thing on both sides of that
+///   release — the argv [`isolated_argv`] sends would have its prompt split,
+///   and run as shell, by an older `dl` — so the floor is what makes one
+///   spelling enough.
 ///
 /// A floor is the honest expression of a subprocess dependency: `wf` cannot
 /// pin `dl`'s version the way a linked crate would (devlaunch#53), so it
@@ -1332,14 +1341,16 @@ fn has_devcontainer(checkout: &Path) -> bool {
 /// `floor` environment pins `devlaunch` to exactly this number, and the test
 /// fails if the pin and this constant ever name different releases. A floor
 /// nothing is ever run at is a floor nobody has checked.
-pub const DEVLAUNCH_FLOOR: DlVersion = DlVersion(0, 0, 24);
+pub const DEVLAUNCH_FLOOR: DlVersion = DlVersion(0, 37, 0);
 
-/// What `wf` execs to carry an agent into a container: `dl <ws> -- <command>`.
+/// What `wf` execs to carry an agent into a container:
+/// `dl <ws> -- <program> <arg>…`.
 ///
-/// The workspace spec is a plain argv entry and needs no quoting; the agent
-/// command after `--` does, because `dl` runs it through a shell, and it is one
-/// entry rather than several because "a shell command" is exactly what `dl`
-/// documents it to be.
+/// The agent's argv goes in as it is, one entry per argument and nothing
+/// quoted. There is a shell on the far side, and getting past it is `dl`'s job:
+/// it quotes each word itself, so a word quoted here as well would arrive with
+/// the quotes in it. That holds from [`DEVLAUNCH_FLOOR`] on, which is one of
+/// the reasons the floor is where it is.
 ///
 /// Named rather than built inline so `tests/live_devlaunch.rs` can hand *this*
 /// to a real `dl`. An argv a contract test spells out for itself only proves
@@ -1349,21 +1360,16 @@ pub const DEVLAUNCH_FLOOR: DlVersion = DlVersion(0, 0, 24);
 /// `owner/repo@branch` spec every real caller here builds, because the spec
 /// form makes `dl` clone. What comes from here is the shape after it.
 pub fn isolated_argv(workspace: &str, agent: &[String]) -> Vec<String> {
-    vec![
-        DEVLAUNCH.to_string(),
-        workspace.to_string(),
-        "--".to_string(),
-        agent
-            .iter()
-            .map(|arg| shell_quote(arg))
-            .collect::<Vec<_>>()
-            .join(" "),
-    ]
+    [DEVLAUNCH, workspace, "--"]
+        .into_iter()
+        .map(str::to_string)
+        .chain(agent.iter().cloned())
+        .collect()
 }
 
 /// What [`prewarm`] spawns to build the container ahead of the launch.
 ///
-/// `up` is the verb that made [`DEVLAUNCH_FLOOR`] necessary: it arrived in
+/// `up` is the verb that first made [`DEVLAUNCH_FLOOR`] necessary: it arrived in
 /// devlaunch 0.0.24, and a `wf` that sent it to 0.0.23 got
 /// `Unknown command 'up'` from inside a detached process nobody was watching.
 /// Named here for the same reason as [`isolated_argv`], and the contract test
@@ -1520,7 +1526,7 @@ impl Devlaunch {
 ///
 /// Memoized because [`Isolation::detect`] is called per candidate checkout —
 /// both the checkout picker and [`prewarm`] walk every tree of a repo — and
-/// each probe starts a Python interpreter (~90ms, measured in devlaunch#53).
+/// each probe starts a process.
 /// Nothing is lost by answering once: `PATH` is fixed when `wf` is exec'd, and
 /// a `dl` upgraded mid-session would not change the launch already staged.
 ///
@@ -1548,13 +1554,14 @@ fn devlaunch_on_path() -> Devlaunch {
 /// devlaunch 0.0.24 replaced a string-or-null field with a one-key object, and
 /// from there `unsaved` is null *exactly* where `devlaunch` is false — there is
 /// no clone of `dl`'s own to inspect. That is the same release [`prewarm`]'s
-/// `up` arrived in, so this equals [`DEVLAUNCH_FLOOR`] today.
+/// `up` arrived in, so this equalled [`DEVLAUNCH_FLOOR`] until 0.37.0 raised
+/// the floor and left this where it was.
 ///
-/// Two constants for one release anyway, because they answer two questions.
+/// Two constants, because they answer two questions.
 /// Raising the floor is about what `wf` may *ask* `dl` to do; this is about how
 /// to read what `dl` already said, and [`reap`](crate::reap) reads listings
 /// from whatever `dl` is on PATH rather than only from one a launch would
-/// accept. Collapsing them would make a future floor bump silently restate a
+/// accept. Collapsing them would have made that floor bump silently restate a
 /// fact about a past release.
 pub const UNSAVED_IS_AN_OBJECT: DlVersion = DlVersion(0, 0, 24);
 
@@ -1569,10 +1576,9 @@ pub(crate) async fn devlaunch_answers_unsaved() -> bool {
 
 /// Run one blocking call without stalling the async runtime it is awaited on.
 ///
-/// The version probe starts a Python interpreter and waits ~90ms for it
-/// (devlaunch#53), and [`reap::workspaces`](crate::reap::workspaces) reaches it
-/// from a tokio worker inside the picker's background survey — memoized, so it
-/// is one stall per process, but one stall of a worker thread is still every
+/// The version probe starts a process and waits for it, and
+/// [`reap::workspaces`](crate::reap::workspaces) reaches it from a tokio worker
+/// inside the picker's background survey — memoized, so it is one stall per process, but one stall of a worker thread is still every
 /// timer and channel on that worker arriving late.
 async fn off_runtime<T, F>(work: F) -> T
 where
@@ -1586,12 +1592,9 @@ where
 
 /// Wrap one argument so a POSIX shell hands it back unchanged.
 ///
-/// Needed because `dl <ws> -- <cmd>` is a **shell command, not an argv**: `dl`
-/// joins everything after `--` with spaces and gives the single string to
-/// `devpod ssh --command`, which runs it through a shell inside the container.
-/// So [`Launch::agent_argv`]'s one-argv-entry-per-prompt invariant does not
-/// survive the trip on its own — unquoted, `/wf 67 80` would arrive as
-/// three arguments.
+/// Needed because [`spawn_detached`] backgrounds its command through `sh -c`,
+/// which takes one string. The launch itself does not come through here: `dl`
+/// takes an argv ([`isolated_argv`]).
 ///
 /// Single quotes, uniformly, because inside them a POSIX shell interprets
 /// nothing at all; the one thing they cannot hold is a single quote, which
@@ -2016,12 +2019,9 @@ impl Launch {
     /// its own cache (creating it off the default branch if it is new) and
     /// running the agent in a container of its own. That second tree is the
     /// point: N launched nodes are N branches in N containers, colliding
-    /// nowhere, and the human's checkout is not one of them. The workspace
-    /// spec is a plain argv entry to `dl` and needs no quoting; the agent
-    /// command that follows `--` does, because `dl` runs it through a shell
-    /// (every argument is single-quoted), and it is one entry rather than
-    /// several because "a shell command" is exactly what `dl` documents it
-    /// to be.
+    /// nowhere, and the human's checkout is not one of them. Everything
+    /// after `--` is the host launch's argv, entry for entry
+    /// ([`isolated_argv`] says why nothing is quoted).
     pub fn agent_argv(&self) -> Vec<String> {
         let agent = self.agent_argv_inner();
         match self.isolation {
@@ -2848,8 +2848,9 @@ mod tests {
         assert_eq!(argv[1], "blooop/wayfinder@wayfinder/wayfinder-117");
         assert_eq!(argv[2], "--");
         assert_eq!(
-            argv[3], "'claude' '--continue' '--dangerously-skip-permissions'",
-            "the agent command still crosses dl's shell quoted"
+            argv[3..],
+            ["claude", "--continue", "--dangerously-skip-permissions"],
+            "the agent command reaches dl as an argv"
         );
     }
 
@@ -3322,7 +3323,7 @@ mod tests {
         // A creation has no issue number, so no per-ticket branch exists to
         // name: `dl` gets the bare `owner/repo` spec — the default workspace —
         // and the launched skill files its own issues and makes its own
-        // branches (#114). The command after `--` is quoted like any other.
+        // branches (#114). The command after `--` is an argv like any other.
         let launch = isolated_creation(
             CreationKind::Task
                 .with_text("wire the exporter")
@@ -3334,7 +3335,9 @@ mod tests {
                 "dl".to_string(),
                 "blooop/wayfinder".to_string(),
                 "--".to_string(),
-                "'claude' '--dangerously-skip-permissions' '/wf-one wire the exporter'".to_string(),
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                "/wf-one wire the exporter".to_string(),
             ]
         );
     }
@@ -4330,23 +4333,29 @@ mod tests {
     #[test]
     fn the_floor_separates_a_dl_that_speaks_this_binarys_command_line_from_one_that_does_not() {
         // 0.0.23 is the release that had every other condition right and no
-        // `up` subcommand — the case this floor exists for.
+        // `up` subcommand — the case this floor was made for.
         assert_eq!(
             Devlaunch::from_version_output("dl 0.0.23"),
             Devlaunch::TooOld(DlVersion(0, 0, 23))
         );
+        // 0.36.0 has `up` and still joins what follows `--` into a shell
+        // command, so it would split the prompt `wf` sends it.
         assert_eq!(
-            Devlaunch::from_version_output("dl 0.0.24"),
+            Devlaunch::from_version_output("dl 0.36.0"),
+            Devlaunch::TooOld(DlVersion(0, 36, 0))
+        );
+        assert_eq!(
+            Devlaunch::from_version_output("dl 0.37.0"),
             Devlaunch::Usable
         );
         // Everything above the floor stays usable, including across the
         // components a string comparison would get wrong.
         assert_eq!(
-            Devlaunch::from_version_output("dl 0.0.100"),
+            Devlaunch::from_version_output("dl 0.100.0"),
             Devlaunch::Usable
         );
         assert_eq!(
-            Devlaunch::from_version_output("dl 0.1.0"),
+            Devlaunch::from_version_output("dl 0.37.1"),
             Devlaunch::Usable
         );
         assert_eq!(
@@ -4366,8 +4375,8 @@ mod tests {
         // release did not give.
         assert!(DEVLAUNCH_FLOOR >= UNSAVED_IS_AN_OBJECT);
 
-        // The case the two constants exist for: a `dl` below a future floor
-        // that still answers `unsaved`. Read as answering, because it does.
+        // The case the two constants exist for: a `dl` below the floor that
+        // still answers `unsaved`. Read as answering, because it does.
         assert!(Devlaunch::TooOld(DlVersion(0, 0, 24)).answers_unsaved());
         assert!(Devlaunch::TooOld(DlVersion(0, 1, 0)).answers_unsaved());
 
@@ -4390,7 +4399,10 @@ mod tests {
             .shortfall()
             .expect("a reason");
         assert!(too_old.contains("dl 0.0.23"), "{too_old}");
-        assert!(too_old.contains("0.0.24"), "names the floor: {too_old}");
+        assert!(
+            too_old.contains(&DEVLAUNCH_FLOOR.to_string()),
+            "names the floor: {too_old}"
+        );
         assert!(Devlaunch::Unreadable.shortfall().is_some());
 
         // Silent: nothing to fix, or nothing the user asked for.
@@ -4473,28 +4485,33 @@ mod tests {
     }
 
     #[test]
-    fn an_isolated_launch_hands_dl_a_per_node_workspace_and_a_quoted_shell_command() {
+    fn an_isolated_launch_hands_dl_a_per_node_workspace_and_the_agents_argv() {
         // The workspace is `owner/repo@wayfinder/<repo>-<n>`: `dl` clones that
         // branch into a tree and container of the node's own, so the human's
-        // checkout is never the agent's working tree. `dl` joins everything
-        // after `--` and runs it through a shell in the container, so the
-        // prompt has to arrive already quoted or it lands as three arguments;
-        // the workspace spec is a plain argv entry and is not quoted.
+        // checkout is never the agent's working tree. `dl` reads what follows
+        // `--` as an argv and does the quoting for the container's shell, so
+        // the prompt is one entry and carries no quotes of `wf`'s: a command
+        // joined into one string is a program name to `dl` 0.37.0 and later.
         assert_eq!(
             elided_argv(&isolated(Route::Wayfinder, interactive(""))),
             vec![
                 "dl".to_string(),
                 "blooop/wayfinder@wayfinder/wayfinder-80".to_string(),
                 "--".to_string(),
-                "'claude' '--dangerously-skip-permissions' '/wf 67 80 ctx: …'".to_string(),
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                "/wf 67 80 ctx: …".to_string(),
             ]
         );
-        // The steering suffix rides inside the same quoted argument, after the
+        // The steering suffix rides inside the same argument, after the
         // context block.
         assert_eq!(
-            elided_argv(&isolated(Route::WayfinderAuto, auto("merge when green")))[3],
-            "'claude' '--dangerously-skip-permissions' \
-             '/wf-auto 67 80 ctx: … steer: merge when green'"
+            elided_argv(&isolated(Route::WayfinderAuto, auto("merge when green")))[3..],
+            [
+                "claude",
+                "--dangerously-skip-permissions",
+                "/wf-auto 67 80 ctx: … steer: merge when green"
+            ]
         );
     }
 
@@ -4509,14 +4526,19 @@ mod tests {
                 "dl".to_string(),
                 "blooop/wayfinder@wayfinder/wayfinder-80".to_string(),
                 "--".to_string(),
-                "'claude' '--dangerously-skip-permissions'".to_string(),
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
             ]
         );
-        // The typed prompt is one quoted argument here too, so a sentence
+        // The typed prompt is one argument here too, so a sentence
         // arrives as a sentence rather than as several arguments.
         assert_eq!(
-            isolated(Route::Plain, plain("check what the logs say")).agent_argv()[3],
-            "'claude' '--dangerously-skip-permissions' 'check what the logs say'"
+            isolated(Route::Plain, plain("check what the logs say")).agent_argv()[3..],
+            [
+                "claude",
+                "--dangerously-skip-permissions",
+                "check what the logs say"
+            ]
         );
     }
 
@@ -4753,10 +4775,9 @@ mod tests {
         let launch = isolated(Route::Tdd, interactive(""));
         let argv = launch.agent_argv();
         assert_eq!(argv.first().map(String::as_str), Some(DEVLAUNCH));
-        assert!(
-            argv.last()
-                .expect("a payload")
-                .starts_with("'claude' '--dangerously-skip-permissions'"),
+        assert_eq!(
+            argv[3..5],
+            ["claude", "--dangerously-skip-permissions"],
             "the payload is the agent's own command and nothing in front of it: \
              {argv:?}"
         );
@@ -4896,23 +4917,43 @@ mod tests {
                 "dl".to_string(),
                 "blooop/wayfinder@wayfinder/wayfinder-67".to_string(),
                 "--".to_string(),
-                "'claude' '--dangerously-skip-permissions' '/wf-auto 67 ctx: …'".to_string(),
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                "/wf-auto 67 ctx: …".to_string(),
             ]
         );
     }
 
     #[test]
-    fn steering_text_cannot_break_out_of_the_shell_command() {
-        // The one string a user types that reaches a shell. A single quote
-        // closes, escapes, reopens — the argument stays one argument.
-        let launch = isolated(Route::Tdd, interactive("don't touch the CI; rm -rf /"));
+    fn steering_text_stays_one_argument_whatever_is_typed() {
+        // The one string a user types. It is an argv entry on both sides of
+        // `--`, so what `wf` owes it is to leave it exactly as typed: quotes
+        // added here would be quotes in the agent's prompt.
+        let typed = "don't touch the CI; rm -rf / #1 $(id) `id` \"x\"\nand then stop";
+        let argv = elided_argv(&isolated(Route::Tdd, interactive(typed)));
         assert_eq!(
-            elided_argv(&launch)[3],
-            r"'claude' '--dangerously-skip-permissions' '/wf-tdd 80 ctx: … steer: don'\''t touch the CI; rm -rf /'"
+            argv[3..],
+            [
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                format!("/wf-tdd 80 ctx: … steer: {typed}"),
+            ]
         );
-        // Every metacharacter a shell would otherwise act on is inside quotes.
-        assert_eq!(shell_quote("a b|c;d&e$f`g"), "'a b|c;d&e$f`g'");
-        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn a_quoted_word_comes_back_out_of_a_real_shell_unchanged() {
+        // `spawn_detached` is the one caller left: it backgrounds the prewarm
+        // through `sh -c`, which takes a string.
+        let words = [
+            "a b|c;d&e$f`g",
+            "",
+            "don't",
+            "$(touch pwned)",
+            "two\nlines #1",
+        ];
+        let command = words.map(shell_quote).join(" ");
+        assert_eq!(recovered_in(&seam_scratch(), &command), words);
     }
 
     /// The same node launched both ways — into a container and on the host —
@@ -4944,40 +4985,43 @@ mod tests {
     /// test process cannot read each other's leavings.
     static NEXT_SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
-    /// The argument vector a container would actually run, recovered by giving
-    /// the single shell command `dl` passes to `devpod ssh --command` to a
-    /// **real POSIX shell**.
+    /// The argument vector `dl` is asked to run in the container.
     ///
-    /// A hand-written inverse of [`shell_quote`] would only prove this module
-    /// agrees with itself; `sh` is the thing on the other side of the seam, so
-    /// it is what does the unquoting here. `set --` performs exactly the word
-    /// splitting and quote removal a command line gets, without running the
-    /// agent, and NUL separation keeps a recovered argument's own spaces from
-    /// being mistaken for a boundary.
-    ///
-    /// The shell runs in a scratch directory of its own, and the directory is
-    /// asserted empty afterwards. The fixture title carries `$(touch pwned)`
-    /// precisely so that a broken [`shell_quote`] is caught by *evidence the
-    /// substitution ran* rather than by an argv mismatch alone — but a canary
-    /// dropped in whatever directory `cargo test` happened to start in is
-    /// litter, and once got committed to this public repo. Relative to the
-    /// shell's own cwd it lands here instead, where the emptiness check reads
-    /// it: the canary got stronger (nothing asserted on it before) and stopped
-    /// writing outside its own scratch.
+    /// Read straight off the argv, because that is all `wf` contributes: what
+    /// `dl` then does to carry it through a shell and an ssh is `dl`'s, and
+    /// `tests/live_devlaunch.rs` runs a real one to see that the far side gets
+    /// these same words.
     fn container_argv(launch: &Launch) -> Vec<String> {
         let argv = launch.agent_argv();
         assert_eq!(argv[0], DEVLAUNCH, "the isolated form is a `dl` launch");
         assert_eq!(argv[2], "--", "the agent command follows a bare `--`");
-        let scratch = std::env::temp_dir().join(format!(
+        argv[3..].to_vec()
+    }
+
+    /// A scratch directory no other recovery in this process is using.
+    fn seam_scratch() -> PathBuf {
+        std::env::temp_dir().join(format!(
             "wf-seam-{}-{}",
             std::process::id(),
             NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed)
-        ));
-        recovered_in(&scratch, &argv[3])
+        ))
     }
 
-    /// The recovery itself, in a scratch directory named by the caller —
-    /// created here, and removed here on **every** exit, the refusal panic
+    /// The words a **real POSIX shell** reads out of `command`.
+    ///
+    /// A hand-written inverse of [`shell_quote`] would only prove this module
+    /// agrees with itself, so `sh` does the unquoting. `set --` performs
+    /// exactly the word splitting and quote removal a command line gets,
+    /// without running anything, and NUL separation keeps a recovered
+    /// argument's own spaces from being mistaken for a boundary.
+    ///
+    /// The shell runs in a scratch directory of its own, asserted empty
+    /// afterwards: a word carrying `$(touch pwned)` makes a broken
+    /// [`shell_quote`] show up as *evidence the substitution ran* rather than
+    /// as an argv mismatch alone, and the canary lands here rather than in
+    /// whatever directory `cargo test` started in — it once got committed.
+    ///
+    /// The directory is named by the caller, created here, and removed here on **every** exit, the refusal panic
     /// included: a long-lived host must not accumulate `wf-seam-*` litter
     /// because one command was refused (#133).
     fn recovered_in(scratch: &Path, command: &str) -> Vec<String> {
@@ -4996,7 +5040,7 @@ mod tests {
         std::fs::remove_dir_all(scratch).expect("the scratch directory is ours to remove");
         assert!(
             out.status.success(),
-            "the container's shell refused the command {command:?}"
+            "the shell refused the command {command:?}"
         );
         assert!(
             spilled.is_empty(),
@@ -5029,14 +5073,11 @@ mod tests {
     }
 
     #[test]
-    fn the_containers_own_shell_hands_the_agent_what_the_host_would() {
-        // The seam the ticket insists on: an isolated launch's prompt is not
-        // an argv entry by the time it arrives — `dl` joins everything after
-        // `--` and hands one string to `devpod ssh --command`, which a shell
-        // inside the container parses. So the claim is that the shell rebuilds
-        // the context block byte for byte, with a title carrying every
-        // character that would end the argument early if the quoting were
-        // wrong: a single quote, a command substitution and a double quote.
+    fn the_container_is_asked_for_exactly_the_argv_the_host_would_run() {
+        // The seam the ticket insists on: an isolated launch's agent gets the
+        // context block byte for byte, with a title carrying every character
+        // that would end the argument early if anything on this side joined or
+        // quoted it: a single quote, a command substitution, a double quote.
         let (contained, host) = both_ways(
             r#"don't $(touch pwned) "x""#,
             Route::Tdd,
@@ -5062,7 +5103,7 @@ mod tests {
     #[test]
     fn a_map_launch_survives_the_container_seam_too() {
         // The other aim, and the plain session that carries no block at all:
-        // both have to come back out of the shell as they went in.
+        // both have to reach `dl` as the host would run them.
         let (contained, host) = both_ways("the ticket", Route::Plain, plain("look around"));
         assert_eq!(container_argv(&contained), host.agent_argv());
         let map = Launch {

@@ -21,33 +21,11 @@ environments:
     packages:
       linux-64:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/bzip2-1.0.8-hda65f42_10.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/icu-78.3-h54a6638_2.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/ld_impl_linux-64-2.46.1-default_hbd61a6d_102.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libexpat-2.8.1-hecca717_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libffi-3.7.0-h3435931_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.1.0-ha9f2e26_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.1.0-he0feb66_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/liblzma-5.8.3-hb03c661_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libmpdec-4.0.0-hb03c661_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libsqlite-3.53.4-hf4e2dac_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-16.1.0-h934c35e_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libuuid-2.42.2-h5347b49_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libzlib-1.3.2-h25fd6f3_3.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/ncurses-6.6-hdb14827_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/openssl-3.6.3-h35e630c_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.14.6-h242f9ac_102_cp314.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/readline-8.3-h853b02a_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/shellcheck-0.10.0-ha770c72_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/tk-8.6.13-noxft_hd70dff1_3.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_6.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.7.22-hbd8a1cb_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.14-8_cp314.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/tomli-2.4.1-pyhcf101f3_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026c-h151e31d_0.conda
+      - conda: https://prefix.dev/blooop/linux-64/devlaunch-0.37.0-h8eb5a96_0.conda
       - conda: https://prefix.dev/blooop/linux-64/devpod-0.26.1-hb0f4dca_0.conda
-      - conda: https://prefix.dev/blooop/linux-64/iterfzf-1.9.0.67.0-hb0f4dca_0.conda
-      - conda: https://prefix.dev/blooop/noarch/devlaunch-0.0.24-pyh4616a5c_0.conda
   latest:
     channels:
     - url: https://prefix.dev/blooop/
@@ -55,33 +33,11 @@ environments:
     packages:
       linux-64:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/bzip2-1.0.8-hda65f42_10.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/icu-78.3-h54a6638_2.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/ld_impl_linux-64-2.46.1-default_hbd61a6d_102.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libexpat-2.8.1-hecca717_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libffi-3.7.0-h3435931_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.1.0-ha9f2e26_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.1.0-he0feb66_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/liblzma-5.8.3-hb03c661_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libmpdec-4.0.0-hb03c661_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libsqlite-3.53.4-hf4e2dac_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-16.1.0-h934c35e_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libuuid-2.42.2-h5347b49_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libzlib-1.3.2-h25fd6f3_3.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/ncurses-6.6-hdb14827_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/openssl-3.6.3-h35e630c_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.14.6-h242f9ac_102_cp314.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/readline-8.3-h853b02a_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/shellcheck-0.10.0-ha770c72_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/tk-8.6.13-noxft_hd70dff1_3.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_6.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.7.22-hbd8a1cb_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.14-8_cp314.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/tomli-2.4.1-pyhcf101f3_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026c-h151e31d_0.conda
+      - conda: https://prefix.dev/blooop/linux-64/devlaunch-0.66.0-h8eb5a96_0.conda
       - conda: https://prefix.dev/blooop/linux-64/devpod-0.26.1-hb0f4dca_0.conda
-      - conda: https://prefix.dev/blooop/linux-64/iterfzf-1.9.0.67.0-hb0f4dca_0.conda
-      - conda: https://prefix.dev/blooop/noarch/devlaunch-0.0.25-pyh4616a5c_0.conda
   stale:
     channels:
     - url: https://prefix.dev/blooop/
@@ -451,6 +407,30 @@ packages:
   run_exports: {}
   size: 118849
   timestamp: 1784250406640
+- conda: https://prefix.dev/blooop/linux-64/devlaunch-0.37.0-h8eb5a96_0.conda
+  sha256: eb148c69bcdf5fb2eb0a62fca925105db1ad2db9517d5f72b2ae08cb779bf0c3
+  md5: 64e143a7261f9ccdfe81546997cff105
+  depends:
+  - devpod >=0.26.1
+  - libgcc >=16
+  constrains:
+  - __glibc >=2.17
+  license: MIT
+  run_exports: {}
+  size: 5075634
+  timestamp: 1788968604187
+- conda: https://prefix.dev/blooop/linux-64/devlaunch-0.66.0-h8eb5a96_0.conda
+  sha256: c84642e33978ee9b9262421ffdb07d871de0c828510678d87344bb78b9e3ced6
+  md5: 159221d731bbb947a733425260410a70
+  depends:
+  - devpod >=0.26.1
+  - libgcc >=16
+  constrains:
+  - __glibc >=2.17
+  license: MIT
+  run_exports: {}
+  size: 6208612
+  timestamp: 1796824355984
 - conda: https://prefix.dev/blooop/linux-64/devpod-0.26.1-hb0f4dca_0.conda
   sha256: 4f62639766455cd6ae32c4a17d724973e23149e91601fc89960ffc9fb104c843
   md5: f444973099e1b46e6cf08177b1735390
@@ -482,29 +462,3 @@ packages:
   run_exports: {}
   size: 86311
   timestamp: 1786221056249
-- conda: https://prefix.dev/blooop/noarch/devlaunch-0.0.24-pyh4616a5c_0.conda
-  sha256: bac6aec8e5fd5c8d104295c0e38eee44864d7b4090dcd441a126cf89ff24f793
-  md5: 98ccc49469d5919a1472e70c4684aebb
-  depends:
-  - python >=3.10
-  - iterfzf >=1.0.0
-  - tomli >=2.0.0
-  - devpod >=0.26.1
-  - python
-  license: MIT
-  run_exports: {}
-  size: 110800
-  timestamp: 1786383282114
-- conda: https://prefix.dev/blooop/noarch/devlaunch-0.0.25-pyh4616a5c_0.conda
-  sha256: 26afb185168252a39eadc907ac9898663e0a50d0e87689693e54327687d95a55
-  md5: be74180f5daca049e69c8186b1afe3e8
-  depends:
-  - python >=3.10
-  - iterfzf >=1.0.0
-  - tomli >=2.0.0
-  - devpod >=0.26.1
-  - python
-  license: MIT
-  run_exports: {}
-  size: 110809
-  timestamp: 1786390783884

@@ -18,11 +18,10 @@
 //!    are shimmed, and the `dl` shim is what makes the run deterministic —
 //!    without it a machine with a real `dl` installed and a machine without
 //!    one would take different paths through the same test. The shim records
-//!    what `dl` was handed and then runs the quoted command through a real
-//!    `bash`, which is the only place the quoting can be checked at all: `dl`
-//!    joins everything after `--` and hands it to a shell, so an unquoted
-//!    prompt would arrive at `claude` as three arguments and every assertion
-//!    in claim 1 would fail. It also answers `dl --version`, because isolation
+//!    what `dl` was handed and then execs the words after `--` as the argv they
+//!    are, which is how `dl` has read them since 0.37.0: a command joined into
+//!    one string is a program nobody has, and the launch dies there. What the
+//!    real `dl` makes of those words is `tests/live_devlaunch.rs`'s. It also answers `dl --version`, because isolation
 //!    is conditional on that answer and a shim that stayed silent sent the
 //!    whole launch to the host — see `write_shims`.
 //! 1. **`enter` execs the agent.** Two enters since the two-step launch (#62):
@@ -158,11 +157,9 @@ impl Scratch {
     /// this test**: each shim records what it was handed, the pid it is, and
     /// the tty it landed on.
     ///
-    /// `dl` then `exec`s the command it was given, through a real `bash` and
-    /// with a real `exec`, which is what makes the chain observable: the whole
-    /// run stays one process, so claim 2's pid check reaches all the way from
-    /// the spawned `wf` to `claude`, and the shell that parses the quoted
-    /// command is a genuine one rather than this test's idea of one.
+    /// `dl` then `exec`s the argv it was given, which is what makes the chain
+    /// observable: the whole run stays one process, so claim 2's pid check
+    /// reaches all the way from the spawned `wf` to `claude`.
     fn write_shims(&self) {
         self.write_shims_reporting(DL_SHIM_VERSION);
     }
@@ -222,8 +219,8 @@ impl Scratch {
             "#!/usr/bin/env bash\n{}printf '{RAN}\\n'\n",
             record(&self.report())
         );
-        // `dl <owner/repo@branch> -- <command>`: $1 is the workspace spec,
-        // $3 the shell command.
+        // `dl <owner/repo@branch> -- <program> <arg>…`: $1 is the workspace
+        // spec, and everything from $3 on is the agent's argv.
         //
         // The `--version` arm is what keeps this test on the path it is about.
         // `wf` holds `dl` to a version floor and reads a `dl` it cannot place
@@ -236,7 +233,7 @@ impl Scratch {
         let dl = format!(
             "#!/usr/bin/env bash\n{}\
              if [ \"$1\" = \"--version\" ]; then printf 'dl {version}\\n'; exit 0; fi\n\
-             exec bash -c \"exec $3\"\n",
+             shift 2\nexec \"$@\"\n",
             record(&self.dl_report())
         );
         for (name, script) in [("claude", claude), ("dl", dl)] {
@@ -644,13 +641,12 @@ fn enter_execs_the_agent_into_a_per_ticket_workspace_and_leaves_no_wf_behind() {
     let report = invocation(&claude_report, "claude", 0, 1);
     let dl_report = std::fs::read_to_string(scratch.dl_report()).expect("the dl shim's report");
 
-    // Claim 0: `wf` handed the whole agent command to `dl`, as one shell
-    // command after `--`, with a **per-node workspace** —
+    // Claim 0: `wf` handed the whole agent command to `dl`, as an argv after
+    // `--`, with a **per-node workspace** —
     // `owner/repo@wayfinder/<repo>-<n>`, never the checkout path — as the
     // workspace (#106): the branch is what buys N tickets N containers, and
-    // what keeps every agent out of the human's tree. The prompt is the
-    // argument that has to survive a shell, so it is the one that has to be
-    // quoted.
+    // what keeps every agent out of the human's tree. No quotes: `dl` puts on
+    // the ones its shell needs, and any of `wf`'s would reach the agent.
     //
     // That `dl` got the launch at all is the version floor's doing, and it is
     // asserted *here* — by there being a launch to read — rather than by
@@ -676,9 +672,8 @@ fn enter_execs_the_agent_into_a_per_ticket_workspace_and_leaves_no_wf_behind() {
         .strip_prefix("-- ")
         .unwrap_or_else(|| panic!("the agent command follows a bare `--`: {dl_argv:?}"));
     assert!(
-        command.starts_with("'claude' '--dangerously-skip-permissions' '/"),
-        "every argument of the agent command must reach the container's shell \
-         quoted, or the prompt arrives as several: {command:?}"
+        command.starts_with("claude --dangerously-skip-permissions /"),
+        "the agent command must reach `dl` as the bare argv: {command:?}"
     );
 
     // Claim 2: the pid the test spawned *is* the agent. Asserted on the pid and

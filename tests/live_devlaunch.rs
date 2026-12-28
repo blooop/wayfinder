@@ -58,8 +58,8 @@
 //! # The calls that change the machine
 //!
 //! `dl <id> rm` and `dl <ws> up` build and destroy containers, so they cannot
-//! simply be run. They are not left unchecked either: `dl`'s only devpod spawn
-//! is `subprocess.run(["devpod", ...])` — a bare name on PATH — so a recording
+//! simply be run. They are not left unchecked either: `dl` spawns devpod by a
+//! bare name on PATH, so a recording
 //! `devpod` in front of the **real** `dl` runs devlaunch's own argument
 //! parsing, its own workspace resolution and its own decision about what to ask
 //! devpod, and stops where the container would begin.
@@ -320,49 +320,6 @@ fn verdict() -> Devlaunch {
     Devlaunch::from_version_output(&ask_dl(&["--version"], "version"))
 }
 
-/// The Python interpreter beside the `dl` under test.
-///
-/// Beside it, not the first on PATH: devlaunch is a Python package, and the
-/// only interpreter that can import *this* devlaunch is the one in the same
-/// prefix. A host `python` would either fail to import it or — worse — import a
-/// different copy and answer for a release nobody asked about.
-fn python_of(program: &Path) -> PathBuf {
-    let bin = program.parent().expect("dl lives in a directory");
-    let python = bin.join("python");
-    assert!(
-        python.is_file(),
-        "no interpreter beside {} — this test needs the devlaunch package, \
-         not only the `dl` entry point",
-        program.display()
-    );
-    python
-}
-
-/// Run a snippet against the devlaunch under test and return its stdout.
-///
-/// Reaching past the CLI into the package is deliberate rather than an
-/// oversight, and it is the only way to reach two of the things worth pinning:
-/// the CLI cannot be made to emit a `wouldLose` row without a real workspace
-/// and a devpod daemon. The coupling is honest — a failure here says devlaunch
-/// moved something that defines this contract, which is a thing `wf` needs to
-/// be told rather than to find out from a user.
-fn ask_devlaunch(snippet: &str, args: &[&str], why: &str) -> String {
-    let program = dl();
-    let python = python_of(&program);
-    let out = hermetic(&python, &scratch("devlaunch-ask"))
-        .arg("-c")
-        .arg(snippet)
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("could not run {}: {e}", python.display()));
-    let printed = String::from_utf8_lossy(&out.stdout).into_owned();
-    let complained = String::from_utf8_lossy(&out.stderr).into_owned();
-    refuse_tokens("what devlaunch printed", &printed);
-    refuse_tokens("what devlaunch said", &complained);
-    assert!(out.status.success(), "{why}:\n{}", complained.trim());
-    printed
-}
-
 /// One row of a listing, carrying `unsaved` exactly as devlaunch wrote it.
 ///
 /// Read back through the real parser rather than through a `serde_json` call on
@@ -389,44 +346,100 @@ fn row(unsaved: &str) -> String {
     )
 }
 
-/// What *this* devlaunch says a real clone holds: the JSON its listing would
-/// carry, and the shape it wrote it in.
+/// A checkout where this `dl` keeps the clones it made, under a home of its own.
 ///
-/// The import is tried and its absence read as the older release rather than as
-/// a broken install, which is the one thing this can be wrong about and the
-/// reason `WF_CONTRACT_UNSAVED` is compared against the shape rather than
-/// trusted on its own.
-fn what_dl_says_about(clone: &Path) -> (String, Shape) {
-    let reported = ask_devlaunch(
-        r#"
-import json, sys
-from pathlib import Path
-from devlaunch.workspace_state import read_clone
-state = read_clone(Path(sys.argv[1]))
-try:
-    from devlaunch.workspace_state import unsaved_as_json
-    wire = unsaved_as_json(state.unsaved)
-except ImportError:
-    # devlaunch <= 0.0.23: the field was the bare sentence, with no
-    # serialiser between the value and the listing.
-    wire = state.unsaved
-print(json.dumps({
-    "wire": wire,
-    "shape": "object" if isinstance(wire, dict) else "sentence",
-}))
-"#,
-        &[&clone.to_string_lossy()],
-        "devlaunch could not be asked what a clone holds — `read_clone` is the \
-         function whose answer becomes the `unsaved` field",
+/// The location is the whole trick. `dl` calls a workspace its own when
+/// devpod's source for it lies under `dl`'s cache directory, and it inspects
+/// exactly those — so a scratch repository put there is one the real
+/// `dl --ls --json` reads, with nothing in the way but a `devpod` shim that
+/// names it.
+struct DlClone {
+    home: PathBuf,
+    path: PathBuf,
+}
+
+/// An empty home with an empty directory in it, where `dl` would have cloned.
+fn a_dl_clone(what: &str) -> DlClone {
+    let home = scratch(what).join("home");
+    let _ = std::fs::remove_dir_all(&home);
+    let path = home
+        .join(".cache/devlaunch/repos/blooop/wayfinder")
+        .join(SHIMMED_WORKSPACE);
+    std::fs::create_dir_all(&path).expect("a clone directory");
+    DlClone { home, path }
+}
+
+/// What *this* devlaunch says a real clone holds: the `unsaved` field of the
+/// row its listing prints, and the shape it wrote it in.
+///
+/// Asked through `dl --ls --json`, the same call `wf` makes. This used to
+/// import devlaunch's Python package and call the serialiser directly, which
+/// stopped being possible at 0.1.0, where `dl` became a compiled binary — and
+/// was never quite the claim, since a function's answer is only the contract
+/// if the listing prints it.
+///
+/// `shape` is what the environment claims and decides one thing only: a
+/// release from before the object form answers for a clone it holds a *record*
+/// of, so it is given one. Later releases go by the clone's location, and would
+/// answer a record under this made-up id by renaming the directory. The shape
+/// returned is read off the answer.
+fn what_dl_says_about(clone: &DlClone, shape: Shape) -> (String, Shape) {
+    let local_path = clone.path.to_string_lossy();
+    if shape == Shape::Sentence {
+        let record = serde_json::json!({
+            "version": 2,
+            "repositories": {},
+            "worktrees": { "blooop/wayfinder/wayfinder/wayfinder-1": {
+                "owner": "blooop",
+                "repo": "wayfinder",
+                "branch": "wayfinder/wayfinder-1",
+                "local_path": local_path,
+                "workspace_id": SHIMMED_WORKSPACE,
+                "created_at": "2026-08-01T10:11:12",
+                "last_used": "2026-08-01T10:11:12",
+                "devpod_workspace_id": SHIMMED_WORKSPACE,
+            }},
+        });
+        std::fs::write(
+            clone.home.join(".cache/devlaunch/metadata.json"),
+            record.to_string(),
+        )
+        .expect("the record");
+    }
+    let asked = dl_over_a_shimmed_devpod_in(
+        &clone.home,
+        &local_path,
+        &["--ls".to_string(), "--json".to_string()],
     );
-    let reported: serde_json::Value =
-        serde_json::from_str(reported.trim()).expect("devlaunch's answer as JSON");
-    let shape = match reported["shape"].as_str() {
-        Some("object") => Shape::Object,
-        Some("sentence") => Shape::Sentence,
-        other => panic!("devlaunch reported an unknown shape: {other:?}"),
+    assert!(
+        asked.status.success(),
+        "`dl --ls --json` failed over a clone of its own ({}):\n{}",
+        asked.status,
+        asked.said
+    );
+    // `wf` has to be able to read the document as `dl` printed it, before
+    // anything here takes a field out of it.
+    parse_workspaces(asked.printed.as_bytes()).unwrap_or_else(|e| {
+        panic!(
+            "`wf` could not read this listing ({e:#}): {}",
+            asked.printed
+        )
+    });
+    let listing: serde_json::Value =
+        serde_json::from_str(&asked.printed).expect("the listing as JSON");
+    let listed = &listing[0];
+    assert_eq!(
+        listed["devlaunch"], true,
+        "this dl does not recognise a clone in its own cache as one it made, so \
+         its answer is not about the clone: {listing}"
+    );
+    let unsaved = &listed["unsaved"];
+    let shape = match unsaved {
+        serde_json::Value::Object(_) => Shape::Object,
+        serde_json::Value::String(_) | serde_json::Value::Null => Shape::Sentence,
+        other => panic!("this dl writes `unsaved` as neither shape: {other}"),
     };
-    (reported["wire"].to_string(), shape)
+    (unsaved.to_string(), shape)
 }
 
 #[test]
@@ -562,63 +575,67 @@ fn a_listing_from_a_real_dl_is_one_wf_can_read() {
 #[test]
 #[ignore = "live: contract run — needs pixi and WF_CONTRACT_* (see pixi contract tasks)"]
 fn every_unsaved_answer_this_dl_can_give_is_one_wf_reads() {
-    // The field that has already broken once, asked of the code that writes it.
+    // The field that has already broken once, asked of the program that writes
+    // it.
     //
     // `wf`'s fixtures spell these three keys because somebody read devlaunch's
-    // documentation and typed them out. This asks devlaunch's own
-    // `unsaved_as_json` to produce them instead, so a rename on that side is a
+    // documentation and typed them out. Here three real clones are put in the
+    // three states and the real listing is read, so a rename on that side is a
     // failure here rather than a `wf reap` that silently refuses every
     // workspace on every machine.
     let contract = Contract::read();
     if contract.installed().map(|i| i.unsaved) != Some(Shape::Object) {
         return;
     }
-    let emitted = ask_devlaunch(
-        r#"
-import json
-from devlaunch.workspace_state import (
-    unsaved_as_json, NothingToLose, WouldLose, CouldNotTell,
-)
-for answer in (
-    NothingToLose(),
-    WouldLose("2 uncommitted change(s) (pixi.lock, notes.md)"),
-    CouldNotTell("fatal: not a git repository"),
-):
-    print(json.dumps(unsaved_as_json(answer)))
-"#,
-        &[],
-        "devlaunch could not be asked what it writes for `unsaved` — it has \
-         probably moved or renamed `workspace_state.unsaved_as_json`, which is \
-         the function that defines this contract",
-    );
-    let answers: Vec<&str> = emitted.lines().filter(|l| !l.trim().is_empty()).collect();
+    let clean = a_clone_with_a_remote("unsaved-clean");
+    let dirty = a_clone_with_a_remote("unsaved-dirty");
+    for file in ["pixi.lock", "notes.md"] {
+        std::fs::write(dirty.path.join(file), "half-finished\n").expect("uncommitted work");
+    }
+    let broken = a_dl_clone("unsaved-broken");
+    std::fs::write(broken.path.join(".git"), "gitdir: /nonexistent\n").expect("a broken clone");
+
+    let answer = |clone: &DlClone| what_dl_says_about(clone, Shape::Object).0;
+    let said = |wire: &str, key: &str| {
+        let wire: serde_json::Value = serde_json::from_str(wire).expect("JSON");
+        wire[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("this dl does not answer {key:?} here: {wire}"))
+            .to_string()
+    };
+
+    let wire = answer(&clean);
     assert_eq!(
-        answers.len(),
-        3,
-        "expected one line per arm, got {emitted:?}"
+        read_back(&wire),
+        Some(Unsaved::NothingToLose),
+        "devlaunch writes {wire} for a clone with nothing in it to lose"
     );
 
-    let expected = [
-        Unsaved::NothingToLose,
-        Unsaved::WouldLose("2 uncommitted change(s) (pixi.lock, notes.md)".to_string()),
-        Unsaved::CouldNotTell("fatal: not a git repository".to_string()),
-    ];
-    for (answer, want) in answers.iter().zip(expected) {
-        assert_eq!(
-            read_back(answer).as_ref(),
-            Some(&want),
-            "devlaunch writes {answer} and `wf` read it as something else"
-        );
-    }
+    // The sentences are devlaunch's to word. What is pinned is that `wf` reads
+    // the one that was written, whole, and that it is about this clone.
+    let wire = answer(&dirty);
+    let sentence = said(&wire, "wouldLose");
+    assert!(
+        sentence.contains("pixi.lock") && sentence.contains("notes.md"),
+        "the sentence does not name the files at risk: {sentence:?}"
+    );
+    assert_eq!(read_back(&wire), Some(Unsaved::WouldLose(sentence)));
+
+    let wire = answer(&broken);
+    let sentence = said(&wire, "couldNotTell");
+    assert!(
+        sentence.contains(&*broken.path.to_string_lossy()),
+        "the sentence does not say which clone could not be read: {sentence:?}"
+    );
+    assert_eq!(read_back(&wire), Some(Unsaved::CouldNotTell(sentence)));
 }
 
 #[test]
 #[ignore = "live: contract run — needs pixi and WF_CONTRACT_* (see pixi contract tasks)"]
 fn what_this_dl_says_about_a_clone_holding_work_is_what_wf_reads() {
     // The whole path, on both sides of the version boundary: a real checkout
-    // with a real uncommitted file, inspected by *this* devlaunch's own
-    // `read_clone`, serialised the way *this* release serialises it, and read
-    // back by `wf`. Whatever comes out, `wf` has to arrive at "there is work
+    // with a real uncommitted file, inspected by *this* devlaunch, printed in
+    // its listing the way *this* release prints it, and read back by `wf`. Whatever comes out, `wf` has to arrive at "there is work
     // here" — that is the answer standing between `wf reap` and somebody's
     // afternoon.
     //
@@ -632,14 +649,15 @@ fn what_this_dl_says_about_a_clone_holding_work_is_what_wf_reads() {
     let Some(installed) = contract.installed() else {
         return;
     };
-    let clone = scratch("dirty-clone");
-    let _ = std::fs::remove_dir_all(&clone);
-    std::fs::create_dir_all(&clone).expect("a clone directory");
-    git(&clone, &["init", "-q"]);
-    git(&clone, &["commit", "-q", "--allow-empty", "-m", "first"]);
-    std::fs::write(clone.join("scratch.txt"), "half-finished\n").expect("uncommitted work");
+    let clone = a_dl_clone("dirty-clone");
+    git(&clone.path, &["init", "-q"]);
+    git(
+        &clone.path,
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+    );
+    std::fs::write(clone.path.join("scratch.txt"), "half-finished\n").expect("uncommitted work");
 
-    let (wire, shape) = what_dl_says_about(&clone);
+    let (wire, shape) = what_dl_says_about(&clone, installed.unsaved);
     assert_eq!(
         shape, installed.unsaved,
         "this devlaunch writes `unsaved` as a {shape:?}, but {UNSAVED} in \
@@ -694,22 +712,23 @@ fn whether_wf_trusts_a_missing_unsaved_follows_the_release() {
 /// turns on — "committed" and "exists somewhere else" are not the same fact,
 /// and a checkout whose commits have never left it cannot be staged at all
 /// without a remote for it to be ahead of.
-fn a_clone_with_a_remote(what: &str) -> PathBuf {
-    let root = scratch(what);
-    let (origin, clone) = (root.join("origin.git"), root.join("clone"));
-    for dir in [&origin, &clone] {
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir).expect("a clone directory");
-    }
+fn a_clone_with_a_remote(what: &str) -> DlClone {
+    let clone = a_dl_clone(what);
+    let origin = scratch(what).join("origin.git");
+    let _ = std::fs::remove_dir_all(&origin);
+    std::fs::create_dir_all(&origin).expect("a remote");
     git(&origin, &["init", "-q", "--bare"]);
-    git(&clone, &["init", "-q"]);
-    git(&clone, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&clone.path, &["init", "-q"]);
     git(
-        &clone,
+        &clone.path,
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+    );
+    git(
+        &clone.path,
         &["remote", "add", "origin", &origin.to_string_lossy()],
     );
     git(
-        &clone,
+        &clone.path,
         &["push", "-q", "-u", "origin", "HEAD:refs/heads/main"],
     );
     clone
@@ -758,8 +777,7 @@ fn what_this_dl_says_about_a_pushed_clone_is_what_an_unattended_cleanup_acts_on(
     // is `wf` reading a fixture `wf` wrote.
     //
     // Two real clones of a real repository with a real remote, one holding a
-    // commit that never left it, both inspected by *this* devlaunch's own
-    // `read_clone` and serialised the way this release serialises it.
+    // commit that never left it, both read off *this* devlaunch's own listing.
     let contract = Contract::read();
     let Some(installed) = contract.installed() else {
         return;
@@ -767,7 +785,7 @@ fn what_this_dl_says_about_a_pushed_clone_is_what_an_unattended_cleanup_acts_on(
     let pushed = a_clone_with_a_remote("pushed-clone");
     let unpushed = a_clone_with_a_remote("unpushed-clone");
     git(
-        &unpushed,
+        &unpushed.path,
         &[
             "commit",
             "-q",
@@ -777,14 +795,14 @@ fn what_this_dl_says_about_a_pushed_clone_is_what_an_unattended_cleanup_acts_on(
         ],
     );
 
-    let (held, _) = what_dl_says_about(&unpushed);
+    let (held, _) = what_dl_says_about(&unpushed, installed.unsaved);
     assert!(
         cleared(&cleanup_of(&held)).is_empty(),
         "this dl says a clone holding an unpushed commit is {held}, and `wf` \
          cleared it for an unattended deletion"
     );
 
-    let (safe, _) = what_dl_says_about(&pushed);
+    let (safe, _) = what_dl_says_about(&pushed, installed.unsaved);
     match installed.unsaved {
         // A release that answers for every clone it made: the clone is cleared,
         // and this is the only shape in which an unattended deletion happens at
@@ -994,8 +1012,8 @@ fn a_reap_with_no_dl_refuses_instead_of_guessing() {
 //
 // `dl <ws> rm` and `dl <ws> up` need a devpod daemon and a container, so this
 // file used to check only that `dl --help` still named them. It does not have
-// to stop there. `dl`'s single devpod spawn is `subprocess.run(["devpod", ...])`
-// — a bare name, resolved on PATH — so putting a recording `devpod` in front of
+// to stop there. `dl` spawns devpod by a bare name, resolved on PATH, so
+// putting a recording `devpod` in front of
 // the *real* `dl` runs devlaunch's own argument parsing, its own workspace
 // resolution and its own decision about what to ask devpod, and stops at the
 // point where a container would be built.
@@ -1018,24 +1036,29 @@ const SHIMMED_WORKSPACE: &str = "devlaunch-wayfinder-wayfinder-137-abcdefgh";
 /// the isolated-launch test asks for the value of `--command`. Both used to do
 /// it by string surgery on the whole line, and both were wrong in the same way
 /// — one treated `dl`'s entire output as a single `NAME=value`, the other
-/// assumed `--command` was the last argument. A parse costs four lines and
-/// removes the class.
+/// assumed `--command` was the last argument.
 #[derive(Debug, Clone)]
 struct Call {
     args: Vec<String>,
 }
 
 impl Call {
-    /// `devpod <a> <b>` → `["a", "b"]`.
-    fn parse(line: &str) -> Option<Call> {
-        let rest = line.strip_prefix("devpod")?;
-        Some(Call {
-            args: rest
-                .split('<')
-                .skip(1)
-                .filter_map(|field| field.rsplit_once('>').map(|(arg, _)| arg.to_string()))
-                .collect(),
-        })
+    /// Every call in a recording: each is its argument count and then its
+    /// arguments, all of them NUL-terminated.
+    ///
+    /// NUL because it is the one byte an argument cannot hold. The launch test
+    /// sends a prompt with newlines and angle brackets in it, and a recording
+    /// delimited by either would be read back as calls nobody made.
+    fn read_all(recording: &str) -> Vec<Call> {
+        let mut fields = recording.split_terminator('\0').map(str::to_string);
+        let mut calls = Vec::new();
+        while let Some(count) = fields.next() {
+            let count: usize = count.parse().expect("a call starts with its count");
+            let args: Vec<String> = fields.by_ref().take(count).collect();
+            assert_eq!(args.len(), count, "the recording stops inside a call");
+            calls.push(Call { args });
+        }
+        calls
     }
 
     fn verb(&self) -> Option<&str> {
@@ -1088,6 +1111,9 @@ fn is_variable_name(name: &str) -> bool {
 struct Asked {
     calls: Vec<Call>,
     status: std::process::ExitStatus,
+    /// Its stdout alone: the channel a listing is read from.
+    printed: String,
+    /// Both channels, for a failure message.
     said: String,
 }
 
@@ -1236,11 +1262,17 @@ fn refuse_tokens(what: &str, text: &str) {
 /// `launch::prewarm_argv`, `launch::isolated_argv` — with a leading `dl`
 /// stripped if it carries one. Nothing here spells an argument out.
 fn dl_over_a_shimmed_devpod(argv: &[String], what: &str) -> Asked {
-    let program = dl();
-    let dir = scratch(&format!("devpod-{what}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    let home = dir.join("home");
+    let home = scratch(&format!("devpod-{what}")).join("home");
+    let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("a scratch home");
+    dl_over_a_shimmed_devpod_in(&home, "/nonexistent", argv)
+}
+
+/// The same, in a home the caller laid out, with the one workspace devpod lists
+/// sourced from `local_folder`.
+fn dl_over_a_shimmed_devpod_in(home: &Path, local_folder: &str, argv: &[String]) -> Asked {
+    let program = dl();
+    let dir = home.parent().expect("a home inside a scratch directory");
     let log = dir.join("devpod.log");
     std::fs::write(&log, "").expect("the log");
 
@@ -1253,12 +1285,10 @@ fn dl_over_a_shimmed_devpod(argv: &[String], what: &str) -> Asked {
         &shim,
         format!(
             r#"#!/bin/sh
-printf 'devpod' >> "$DP_LOG"
-for a in "$@"; do printf ' <%s>' "$a" >> "$DP_LOG"; done
-echo >> "$DP_LOG"
+printf '%s\0' "$#" "$@" >> "$DP_LOG"
 case "$1" in
   version) echo "v0.26.1" ;;
-  list) echo '[{{"id":"{SHIMMED_WORKSPACE}","source":{{"localFolder":"/nonexistent"}},"provider":{{"name":"docker"}},"ide":{{"name":"none"}},"lastUsed":"2026-08-08T11:43:27Z"}}]' ;;
+  list) echo '[{{"id":"{SHIMMED_WORKSPACE}","source":{{"localFolder":"{local_folder}"}},"provider":{{"name":"docker"}},"ide":{{"name":"none"}},"lastUsed":"2026-08-08T11:43:27Z"}}]' ;;
   status) echo '{{"state":"Stopped"}}' ;;
   context) echo '{{}}' ;;
 esac
@@ -1280,7 +1310,7 @@ exit 0
         dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let out = hermetic(&program, &home)
+    let out = hermetic(&program, home)
         .args(&after_program)
         .env("PATH", path)
         .env("DP_LOG", &log)
@@ -1288,12 +1318,9 @@ exit 0
         .unwrap_or_else(|e| panic!("could not run {}: {e}", program.display()));
 
     let raw = std::fs::read_to_string(&log).expect("the log");
-    let calls: Vec<Call> = raw.lines().filter_map(Call::parse).collect();
-    let said = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let calls = Call::read_all(&raw);
+    let printed = String::from_utf8_lossy(&out.stdout).into_owned();
+    let said = format!("{printed}{}", String::from_utf8_lossy(&out.stderr));
     // Both channels, each by the rule that suits it: the recording has fields,
     // so it gets the full check; `dl`'s own output does not, so it gets shapes.
     refuse_secrets("the devpod recording", &calls);
@@ -1302,6 +1329,7 @@ exit 0
     Asked {
         calls,
         status: out.status,
+        printed,
         said,
     }
 }
@@ -1412,15 +1440,17 @@ fn the_prewarm_wf_sends_is_the_verb_the_floor_exists_for() {
 
 #[test]
 #[ignore = "live: contract run — needs pixi and WF_CONTRACT_* (see pixi contract tasks)"]
-fn an_isolated_launch_arrives_as_one_shell_command() {
-    // `wf`'s quoting against `dl`'s shell, with nothing between them.
+fn an_isolated_launch_arrives_as_the_argv_wf_sent() {
+    // `wf`'s argv against `dl`'s shell, with nothing between them.
     //
-    // `dl <ws> -- <cmd>` joins everything after `--` and runs it through a
-    // shell inside the container, so `wf` single-quotes each argument and sends
-    // one entry. An unquoted prompt arrives as several arguments and the agent
-    // is launched with the wrong argv — and a prompt is the one thing here that
-    // always contains spaces. This is checked against the real `dl` because the
-    // splitting happens on its side of the boundary.
+    // `dl <ws> -- <program> <arg>…` carries an argv through a shell inside the
+    // container, and from 0.37.0 it does the quoting that takes. Before that it
+    // joined the words, `wf` quoted them itself and sent one string, and the
+    // release that changed sides turned that string into the name of a program
+    // nobody has: every isolated launch exited 127. The splitting happens on
+    // `dl`'s side of the boundary, so it is checked against the real one — with
+    // everything in the prompt that a shell would act on, because steering text
+    // and issue titles are both typed by people.
     let contract = Contract::read();
     if contract.installed().map(|i| i.expect) != Some(Expect::Usable) {
         return;
@@ -1429,6 +1459,11 @@ fn an_isolated_launch_arrives_as_one_shell_command() {
         "claude".to_string(),
         "--dangerously-skip-permissions".to_string(),
         "/wf-one blooop/wayfinder 137".to_string(),
+        "don't \"stop\" $(id) `id` $HOME #12; a|b & <c> \\d *".to_string(),
+        "two\nlines\n".to_string(),
+        String::new(),
+        "NAME=value".to_string(),
+        "--".to_string(),
     ];
     let argv = wf::launch::isolated_argv(SHIMMED_WORKSPACE, &agent);
     let asked = dl_over_a_shimmed_devpod(&argv, "exec");
@@ -1446,8 +1481,10 @@ fn an_isolated_launch_arrives_as_one_shell_command() {
     // payload is then executed, so a reordering or an extra post-launch step on
     // devlaunch's side would have run its container bootstrap — which pipes
     // `curl` into `bash` — on this machine. It is named instead, and required
-    // to be the only match.
+    // to be the only match. Named by the *prompt*, because the bootstrap
+    // installs the agent and so mentions the program too.
     let agent_program = &agent[0];
+    let prompt = &agent[2];
     let carried: Vec<&Call> = asked
         .calls
         .iter()
@@ -1455,13 +1492,13 @@ fn an_isolated_launch_arrives_as_one_shell_command() {
             call.verb() == Some("ssh")
                 && call
                     .value_of("--command")
-                    .is_some_and(|command| command.contains(agent_program.as_str()))
+                    .is_some_and(|command| command.contains(prompt.as_str()))
         })
         .collect();
     assert_eq!(
         carried.len(),
         1,
-        "expected exactly one devpod call carrying `{agent_program}`, and this \
+        "expected exactly one devpod call carrying the prompt, and this \
          test runs the one it finds — so anything but one call means it does \
          not know what it would be running:\n{}",
         asked.shown()
@@ -1469,8 +1506,8 @@ fn an_isolated_launch_arrives_as_one_shell_command() {
     let command = carried[0].value_of("--command").expect("matched above");
 
     // Not asserted as a string. How `dl` escapes this for its own shell is
-    // `dl`'s business and it re-quotes what `wf` already quoted; pinning the
-    // spelling would fail on a change that is none of `wf`'s concern. What `wf`
+    // `dl`'s business; pinning the spelling would fail on a change that is none
+    // of `wf`'s concern. What `wf`
     // depends on is what the *agent* ends up being called with, so the command
     // is run — in a real shell, with `claude` replaced by something that writes
     // its argv down. This is the only place the quoting can actually be
@@ -1482,10 +1519,7 @@ fn an_isolated_launch_arrives_as_one_shell_command() {
     let claude = bin.join(agent_program);
     std::fs::write(
         &claude,
-        format!(
-            "#!/bin/sh\nfor a in \"$@\"; do printf '<%s>' \"$a\" >> '{}'; done\n",
-            seen.display()
-        ),
+        format!("#!/bin/sh\nprintf '%s\\0' \"$@\" > '{}'\n", seen.display()),
     )
     .expect("the agent recorder");
     let mut perms = std::fs::metadata(&claude)
@@ -1520,10 +1554,12 @@ fn an_isolated_launch_arrives_as_one_shell_command() {
         String::from_utf8_lossy(&out.stderr)
     );
     let got = std::fs::read_to_string(&seen).unwrap_or_default();
+    let got: Vec<&str> = got.split_terminator('\0').collect();
     assert_eq!(
-        got, "<--dangerously-skip-permissions></wf-one blooop/wayfinder 137>",
-        "the agent was called with the wrong argv. The prompt has to arrive as \
-         one argument; three is what an unquoted join produces.\nfrom: {command}"
+        got,
+        agent[1..],
+        "the agent was called with something other than the argv `wf` sent.\n\
+         from: {command}"
     );
 }
 
