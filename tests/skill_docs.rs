@@ -611,11 +611,10 @@ fn the_readme_states_the_tracker_injection_posture() {
     assert_eq!(
         readme_paragraph("**The escaping is airtight and the meaning"),
         "**The escaping is airtight and the meaning is not.** The block is one argv \
-         entry built by a JSON serializer, quoted once more for the single seam that \
-         reparses it, so no title can end the argument early, add a flag, or reach a \
-         shell — a real `sh` rebuilds a launch's argv byte for byte in the test suite, \
-         against a title carrying a single quote, a command substitution and a double \
-         quote. What nothing here can check is what the text *says*. A title that reads \
+         entry built by a JSON serializer and handed to `dl` as one, so no title can \
+         end the argument early, add a flag, or reach a shell — the contract tests send \
+         a prompt full of quotes, substitutions and newlines through a real `dl` and a \
+         real shell and get the same argv out. What nothing here can check is what the text *says*. A title that reads \
          like an instruction is still just a title, and an agent that reads it is being \
          talked to by whoever wrote it."
     );

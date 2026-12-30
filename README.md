@@ -12,15 +12,13 @@ pixi global install -c https://prefix.dev/blooop -c conda-forge wf
 ```
 
 The package declares **one** run dependency:
-[`devlaunch`](https://github.com/blooop/devlaunch) `>=0.0.24`, so
+[`devlaunch`](https://github.com/blooop/devlaunch) `>=0.37.0`, so
 `pixi global install wf` is enough to get the agent running inside your repos'
 devcontainers ([Isolation](#isolation-claude-runs-in-the-repos-devcontainer)).
 That is the one thing `wf` will not leave to PATH, because isolation is not an
 error path: with no `dl` a launch silently runs on the host instead, so the
 container half of the binary would be invisibly absent rather than loudly
-missing. It costs python and devpod in the environment — roughly 370 MB once per
-machine, and ~85 MB for a second environment that wants it, since pixi hardlinks
-the rest from its package cache.
+missing. It costs devpod in the environment — roughly 150 MB.
 
 Everything else `wf` finds on PATH and says so plainly when it is missing,
 rather than dragging second copies into its own environment. It wants an
@@ -1156,30 +1154,34 @@ it runs on the host exactly as it always has:
 
 1. the checkout declares one of those two configs,
 2. `dl` is on PATH, and
-3. that `dl` is **0.0.24 or newer**.
+3. that `dl` is **0.37.0 or newer**.
 
 The third is there because "installed" and "speaks this binary's command line"
 are different questions, and asking only the first moved the failure past the
-point where it could still degrade: the prewarm below fires `dl <workspace> up`,
-which no release before 0.0.24 had, so a machine with everything up to date
-satisfied both of the old conditions and then failed *inside* the launch. `wf`
+point where it could still degrade. 0.37.0 is the release where the words after
+`dl <workspace> --` became the agent's argv. An older `dl` joins them and hands
+the result to a shell, which would split the prompt and run whatever it held;
+and the one quoted string `wf` used to send an older `dl` is, to a newer one, the
+name of a program that does not exist, so the launch exits 127. `wf`
 asks `dl --version` once per run instead. A `dl` that is installed and cannot be
 used says so in the launch notice, because that is the fixable case — an absent
 `dl` stays quiet, since a repo may carry a `devcontainer.json` for its editor
 users on a machine that never wanted containers.
 
 Installing `wf` from the channel brings a conforming `dl` with it: the recipe
-declares `devlaunch >=0.0.24`, so the container half of the binary is not
+declares `devlaunch >=0.37.0`, so the container half of the binary is not
 invisibly absent on a fresh machine. That is what takes `wf` from ~3 MB to
-~370 MB where devlaunch is not already present.
+~150 MB where devlaunch is not already present.
 
-**`WF_PREWARM=1` needs `dl` 0.0.24 or newer** — the same floor, and the release
-that set it. `dl <workspace> up` — start without attaching — and the
-per-workspace launch lock are what the warm-up is made of.
-
-**Two older floors, now subsumed by the one above.** Both are kept as the
+**Three older floors, now subsumed by the one above.** All are kept as the
 record of why a floor exists at all — they are what an older `dl` did, and
-0.0.24 is above both, so nothing `wf` will isolate with can still do either.
+0.37.0 is above all three, so nothing `wf` will isolate with can still do any of
+it.
+
+`WF_PREWARM=1` needs **0.0.24**, the release that set the first floor.
+`dl <workspace> up` — start without attaching — and the per-workspace launch
+lock are what the warm-up is made of, and a `dl` without `up` failed inside a
+background process nobody was watching.
 
 Launching several tickets at once means several `dl` processes preparing the
 same repo's cache at the same moment; **0.0.20** is where those runs serialize
@@ -1490,11 +1492,10 @@ and under `wf-auto` there is nobody reading along. Titles are the part `wf`
 itself hands over, and a title is writable by anyone who can open an issue.
 
 **The escaping is airtight and the meaning is not.** The block is one argv
-entry built by a JSON serializer, quoted once more for the single seam that
-reparses it, so no title can end the argument early, add a flag, or reach a
-shell — a real `sh` rebuilds a launch's argv byte for byte in the test suite,
-against a title carrying a single quote, a command substitution and a double
-quote. What nothing here can check is what the text *says*. A title that reads
+entry built by a JSON serializer and handed to `dl` as one, so no title can end
+the argument early, add a flag, or reach a shell — the contract tests send a
+prompt full of quotes, substitutions and newlines through a real `dl` and a real
+shell and get the same argv out. What nothing here can check is what the text *says*. A title that reads
 like an instruction is still just a title, and an agent that reads it is being
 talked to by whoever wrote it.
 

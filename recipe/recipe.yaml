@@ -103,23 +103,19 @@ requirements:
     # runs on the host instead, so the whole container half of this binary is
     # invisibly absent rather than loudly missing, and the person installing
     # `wf` has no way to know they were meant to install a second thing. The
-    # floor is what pairs the two — `dl <workspace> up` (the prewarm) arrived
-    # in devlaunch 0.0.24, and `wf` holds the `dl` it finds to that version at
+    # floor is what pairs the two — devlaunch 0.37.0 is where the words after
+    # `dl <workspace> --` became an argv, which is how `wf` sends the agent
+    # command, and `wf` holds the `dl` it finds to that version at
     # runtime as well, so a source build or an older `dl` earlier on PATH
     # degrades with a reason rather than failing mid-launch.
     #
-    # It is not free: this pulls python and devpod in, taking `wf` from ~3 MB to
-    # ~370 MB on a machine that does not already have devlaunch. Where one does,
-    # the duplicate is far cheaper than it looks — pixi hardlinks from its
-    # package cache, and measured on this env only 85 MB of 354 MB is copied per
-    # environment (the 310 files needing prefix rewriting); the other 269 MB is
-    # shared. So the real cost is ~370 MB once per machine and ~85 MB for the
-    # second environment that wants it.
+    # It is not free: this pulls devpod in, taking `wf` from ~3 MB to ~150 MB on
+    # a machine that does not already have devlaunch.
     #
     # That is the price of `pixi global install wf` being enough on its own, and
     # it is a runtime coupling that a linked `devlaunch-core` crate
     # (devlaunch#53) would dissolve.
-    - devlaunch >=0.0.24
+    - devlaunch >=0.37.0
 
 tests:
   - script:
