@@ -26,6 +26,10 @@
 //! The checkout keeps two jobs: declaring the devcontainer, and hosting
 //! host-mode launches.
 //!
+//! The terminal a launch hands over is also **named** after the node it
+//! launched, and the agent is told to leave that name alone — [`crate::title`]
+//! for both halves and why either alone is worth nothing.
+//!
 //! The one thing that can go wrong is ordering: the terminal must be restored
 //! *before* the image is replaced, because after that there is no `wf` left to
 //! do it. So this module never restores anything and never `exec`s itself off
@@ -42,6 +46,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{MapId, PrLink, Stage, Ticket, TicketType};
 use crate::projects::{Checkout, Resume, Session};
+use crate::title::TerminalTitle;
+
+/// What Claude Code reads to leave the terminal's name alone — the name being
+/// the one a launch just wrote ([`crate::title`]).
+///
+/// Claude Code's own variable, not `wf`'s to spell differently: `wf` is a
+/// writer of it and a writer that invented its own name would be setting
+/// nothing. `aid` sets the same variable on the `claude` it starts
+/// (blooop/devlaunch#436), and the two agree because they are the same fix
+/// applied by whoever started the agent.
+const CLAUDE_QUIET_TITLE_VAR: &str = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE";
 
 /// Which interactive coding agent `wf` becomes after a launch.
 ///
@@ -121,6 +136,29 @@ impl Agent {
         }
     }
 
+    /// The variable that stops this CLI from renaming the terminal a launch
+    /// has just named, or `None` for one with no such variable.
+    ///
+    /// Claude Code writes the title continuously while it runs, so it and the
+    /// escape a launch writes are one contest rather than two signals, and the
+    /// agent wins every round after the first
+    /// ([`crate::title`], blooop/devlaunch#436). Setting this is what makes
+    /// naming the terminal worth doing at all.
+    ///
+    /// **Codex gets `None`, and that is a gap rather than a claim.** Whether
+    /// `codex` writes titles, and what it would read if it does, is not
+    /// something this repo has a source for — and a guessed variable name is
+    /// worse than an unfixed gap, because it looks like a fix. A Codex launch
+    /// therefore names the terminal and lets `codex` rename it, which is the
+    /// same thing that happens today. devlaunch#436 leaves `codex` and
+    /// `gemini` open for the same reason.
+    fn quiet_title_var(self) -> Option<&'static str> {
+        match self {
+            Agent::Claude => Some(CLAUDE_QUIET_TITLE_VAR),
+            Agent::Codex => None,
+        }
+    }
+
     /// The other agent. The picker has two choices, so each horizontal arrow
     /// is both previous and next; naming the operation keeps that fact local.
     #[must_use]
@@ -169,6 +207,13 @@ pub enum Route {
     /// the session opens in the node's workspace and the human drives it.
     Plain,
 }
+
+/// The word that tells `/wf-one` its ticket already exists.
+///
+/// A subcommand-shaped argument rather than a bare number, because `/wf-one`'s
+/// other argument is free text: `wf-one 42` is a task called "42", and this
+/// keeps the two readings apart at the skill's own front door.
+pub const ADOPT_ARG: &str = "adopt";
 
 impl Route {
     /// The bundled skill this route invokes, without the selected agent's
@@ -476,6 +521,14 @@ pub enum Candidate {
     Launch { mode: Mode, route: Route },
     /// Start something new in the staged node's repo.
     Create(CreationKind),
+    /// Put a loose issue under a map of its own and work it — `/wf-one`'s
+    /// route, reached from the inbox rather than from a project row.
+    ///
+    /// Its own variant rather than a [`CreationKind`], because nothing is
+    /// being created that the human has to name: the issue already exists and
+    /// already has a title, so this row takes no text field. That is the whole
+    /// difference between adopting and filing.
+    Adopt,
     /// Rejoin the conversation a previous launch of this node left on this
     /// machine (#35) — no skill, no context block, no fresh session.
     ///
@@ -493,6 +546,7 @@ impl Candidate {
         match self {
             Candidate::Launch { mode, .. } => mode.label(),
             Candidate::Create(kind) => kind.label(),
+            Candidate::Adopt => "adopt",
             Candidate::Resume { .. } => "resume",
         }
     }
@@ -502,6 +556,7 @@ impl Candidate {
         match self {
             Candidate::Launch { mode, .. } => mode.blurb(),
             Candidate::Create(kind) => kind.blurb(),
+            Candidate::Adopt => "put it under a map of its own, then build it",
             // Says what it does, not how long ago: the age is a fact about
             // *this* record and is drawn from it, beside the row.
             Candidate::Resume { .. } => "pick the conversation back up where you left it",
@@ -517,7 +572,7 @@ impl Candidate {
     /// that runs Claude.
     pub fn agent(self, picked: Agent) -> Agent {
         match self {
-            Candidate::Launch { .. } | Candidate::Create(_) => picked,
+            Candidate::Launch { .. } | Candidate::Create(_) | Candidate::Adopt => picked,
             Candidate::Resume { agent } => agent,
         }
     }
@@ -534,6 +589,7 @@ impl Candidate {
         match self {
             Candidate::Launch { route, .. } => route.invocation(agent),
             Candidate::Create(kind) => kind.route().invocation(agent),
+            Candidate::Adopt => Route::One.invocation(agent),
             Candidate::Resume { .. } => {
                 format!("{} {}", agent.program(), agent.resume_argv().join(" "))
             }
@@ -546,7 +602,7 @@ impl Candidate {
     /// their resume flag.
     pub fn field(self) -> &'static str {
         match self {
-            Candidate::Launch { .. } | Candidate::Resume { .. } => "steer",
+            Candidate::Launch { .. } | Candidate::Resume { .. } | Candidate::Adopt => "steer",
             Candidate::Create(kind) => kind.field(),
         }
     }
@@ -878,6 +934,33 @@ pub enum StagedAt {
         /// launched cannot be offered one.
         resume: Option<Resume>,
     },
+    /// An issue the tracker knows about that **no map claims** — a row of the
+    /// loose "yours or unclaimed" cluster.
+    ///
+    /// A third arm rather than a [`StagedAt::Node`] whose `map` is optional,
+    /// for the reason the whole cluster split exists: a mapped node and a
+    /// loose one differ in what can be *done* with them, not in whether a
+    /// field was filled in. A node launches into its map's lifecycle; a loose
+    /// issue has to be adopted into a map before that lifecycle has anywhere
+    /// to keep its breadcrumbs. Making `map` an `Option` would push that
+    /// difference into every route arm and every reader of the launch context.
+    ///
+    /// Deliberately carries no `Aim` and no stage. Adoption is one act with
+    /// one route whatever the issue's type or PR state — the map does not
+    /// exist yet, so there is no lifecycle to be at a stage of — and the
+    /// skill it hands off to reads the issue itself.
+    Loose {
+        /// The issue's own number: what adoption parents under a new map, and
+        /// what the per-node workspace is named after, exactly as a mapped
+        /// node's is.
+        number: u64,
+        /// The issue title, as the picker showed it.
+        title: String,
+        /// The conversation a previous adoption of this issue left on this
+        /// machine, if there is one. An adopted issue keeps its number, so its
+        /// workspace and its session record are the ones any node would have.
+        resume: Option<Resume>,
+    },
     /// A whole project: the repo-level stop every project screen opens on,
     /// and the only stop creation hangs off.
     Project,
@@ -930,17 +1013,51 @@ impl Staged {
     /// dropped.
     #[must_use]
     pub fn with_resume(mut self, resume: Resume) -> Staged {
-        if let StagedAt::Node { resume: slot, .. } = &mut self.at {
-            *slot = Some(resume);
+        match &mut self.at {
+            StagedAt::Node { resume: slot, .. } | StagedAt::Loose { resume: slot, .. } => {
+                *slot = Some(resume);
+            }
+            StagedAt::Project => {}
         }
         self
+    }
+
+    /// The issue adoption would adopt — `None` on every stop that is not a
+    /// loose one, which is every stop the picker never drew an adopt row on.
+    ///
+    /// Shaped like [`Staged::resume`] and for the same reason: the picker's row
+    /// and the act the second enter performs read the same field, so a row
+    /// that could be drawn without something to act on cannot exist.
+    pub fn adoptable(&self) -> Option<u64> {
+        match &self.at {
+            StagedAt::Loose { number, .. } => Some(*number),
+            StagedAt::Node { .. } | StagedAt::Project => None,
+        }
     }
 
     /// The conversation this stop can be resumed into, if any.
     pub fn resume(&self) -> Option<&Resume> {
         match &self.at {
-            StagedAt::Node { resume, .. } => resume.as_ref(),
+            StagedAt::Node { resume, .. } | StagedAt::Loose { resume, .. } => resume.as_ref(),
             StagedAt::Project => None,
+        }
+    }
+
+    /// Stage the adoption of a loose issue — a row of the inbox cluster.
+    ///
+    /// Total where [`Staged::ticket`] refuses: a finished issue has no
+    /// launchable *stage*, but adoption has no stages to be past. Nothing is
+    /// gained by refusing to put a closed issue under a map, and the caller
+    /// keeps its own refusal (a done row is not offered) without this needing
+    /// to restate it.
+    pub fn loose(ticket: &Ticket) -> Staged {
+        Staged {
+            repo: ticket.repo.clone(),
+            at: StagedAt::Loose {
+                number: ticket.number,
+                title: ticket.title.clone(),
+                resume: None,
+            },
         }
     }
 
@@ -964,7 +1081,8 @@ impl Staged {
             StagedAt::Node {
                 aim: Aim::Ticket { title, .. },
                 ..
-            } => title,
+            }
+            | StagedAt::Loose { title, .. } => title,
             StagedAt::Node {
                 aim: Aim::Map, map, ..
             } => &map.title,
@@ -981,7 +1099,10 @@ impl Staged {
     pub fn route(&self, mode: Mode) -> Option<Route> {
         match &self.at {
             StagedAt::Node { aim, .. } => Some(route(aim, mode)),
-            StagedAt::Project => None,
+            // Adoption's route is fixed (`/wf-one`) and does not read the mode
+            // axis, so answering here would be answering a question this stop
+            // does not have — see [`StagedAt::Loose`].
+            StagedAt::Loose { .. } | StagedAt::Project => None,
         }
     }
 
@@ -1032,6 +1153,16 @@ impl Staged {
                     route: route(aim, mode),
                 }))
                 .collect(),
+            // An issue no map claims offers exactly one way forward, plus the
+            // conversation a previous adoption left. There is no mode axis:
+            // `wf-one` owns the whole of a single-ticket map's lifecycle and
+            // decides the small things alone, so "who decides" is already
+            // answered by the route rather than being a row to pick.
+            StagedAt::Loose { resume, .. } => resume
+                .iter()
+                .map(|r| Candidate::Resume { agent: r.agent })
+                .chain([Candidate::Adopt])
+                .collect(),
             // A project names nothing that exists yet, so there is nothing to
             // launch — only the ways to start something.
             StagedAt::Project => CreationKind::all()
@@ -1052,7 +1183,8 @@ impl Staged {
             StagedAt::Node {
                 aim: Aim::Ticket { number, .. },
                 ..
-            } => format!("#{number}"),
+            }
+            | StagedAt::Loose { number, .. } => format!("#{number}"),
             StagedAt::Project => "+new".to_string(),
         }
     }
@@ -1079,6 +1211,11 @@ impl Staged {
     ///   as backing out.
     pub fn node_workspace(&self) -> Option<String> {
         match &self.at {
+            // An adoption runs in the issue's own per-node workspace, the same
+            // one any launch of that number would use, so it prewarms like any
+            // node — the map it is about to be given does not change where the
+            // work happens.
+            StagedAt::Loose { number, .. } => Some(node_workspace_name(&self.repo, *number)),
             StagedAt::Node { aim, map, .. } => Some(node_workspace_name(
                 &self.repo,
                 match aim {
@@ -1180,12 +1317,21 @@ fn has_devcontainer(checkout: &Path) -> bool {
 /// The oldest `dl` whose command line this binary actually speaks.
 ///
 /// Raised whenever `wf` starts calling something an older `dl` does not have,
-/// and that is not hypothetical: [`prewarm`] fires `dl <workspace> up`, and
-/// `up` arrived in devlaunch **0.0.24**. Before this floor existed, a machine
-/// with everything up to date ran `wf` against the released `dl` 0.0.23,
-/// satisfied every condition [`Isolation::detect`] tested, and then failed
-/// inside the prewarm on an argument that release had never heard of — the one
-/// failure mode a PATH lookup cannot see, because the name was there.
+/// or reads differently. Two releases have set it:
+///
+/// - **0.0.24** brought `up`, which [`prewarm`] fires. Before this floor
+///   existed, a machine with everything up to date ran `wf` against the
+///   released `dl` 0.0.23, satisfied every condition [`Isolation::detect`]
+///   tested, and then failed inside the prewarm on an argument that release had
+///   never heard of — the one failure mode a PATH lookup cannot see, because
+///   the name was there.
+/// - **0.37.0** reads the words after `--` as an argv. Before it, `dl` joined
+///   them with spaces and gave the result to a shell, so `wf` sent one quoted
+///   string; from it, that string is the name of a program nobody has, and the
+///   launch exits 127. No spelling means the same thing on both sides of that
+///   release — the argv [`isolated_argv`] sends would have its prompt split,
+///   and run as shell, by an older `dl` — so the floor is what makes one
+///   spelling enough.
 ///
 /// A floor is the honest expression of a subprocess dependency: `wf` cannot
 /// pin `dl`'s version the way a linked crate would (devlaunch#53), so it
@@ -1195,14 +1341,16 @@ fn has_devcontainer(checkout: &Path) -> bool {
 /// `floor` environment pins `devlaunch` to exactly this number, and the test
 /// fails if the pin and this constant ever name different releases. A floor
 /// nothing is ever run at is a floor nobody has checked.
-pub const DEVLAUNCH_FLOOR: DlVersion = DlVersion(0, 0, 24);
+pub const DEVLAUNCH_FLOOR: DlVersion = DlVersion(0, 37, 0);
 
-/// What `wf` execs to carry an agent into a container: `dl <ws> -- <command>`.
+/// What `wf` execs to carry an agent into a container:
+/// `dl <ws> -- <program> <arg>…`.
 ///
-/// The workspace spec is a plain argv entry and needs no quoting; the agent
-/// command after `--` does, because `dl` runs it through a shell, and it is one
-/// entry rather than several because "a shell command" is exactly what `dl`
-/// documents it to be.
+/// The agent's argv goes in as it is, one entry per argument and nothing
+/// quoted. There is a shell on the far side, and getting past it is `dl`'s job:
+/// it quotes each word itself, so a word quoted here as well would arrive with
+/// the quotes in it. That holds from [`DEVLAUNCH_FLOOR`] on, which is one of
+/// the reasons the floor is where it is.
 ///
 /// Named rather than built inline so `tests/live_devlaunch.rs` can hand *this*
 /// to a real `dl`. An argv a contract test spells out for itself only proves
@@ -1212,21 +1360,16 @@ pub const DEVLAUNCH_FLOOR: DlVersion = DlVersion(0, 0, 24);
 /// `owner/repo@branch` spec every real caller here builds, because the spec
 /// form makes `dl` clone. What comes from here is the shape after it.
 pub fn isolated_argv(workspace: &str, agent: &[String]) -> Vec<String> {
-    vec![
-        DEVLAUNCH.to_string(),
-        workspace.to_string(),
-        "--".to_string(),
-        agent
-            .iter()
-            .map(|arg| shell_quote(arg))
-            .collect::<Vec<_>>()
-            .join(" "),
-    ]
+    [DEVLAUNCH, workspace, "--"]
+        .into_iter()
+        .map(str::to_string)
+        .chain(agent.iter().cloned())
+        .collect()
 }
 
 /// What [`prewarm`] spawns to build the container ahead of the launch.
 ///
-/// `up` is the verb that made [`DEVLAUNCH_FLOOR`] necessary: it arrived in
+/// `up` is the verb that first made [`DEVLAUNCH_FLOOR`] necessary: it arrived in
 /// devlaunch 0.0.24, and a `wf` that sent it to 0.0.23 got
 /// `Unknown command 'up'` from inside a detached process nobody was watching.
 /// Named here for the same reason as [`isolated_argv`], and the contract test
@@ -1383,7 +1526,7 @@ impl Devlaunch {
 ///
 /// Memoized because [`Isolation::detect`] is called per candidate checkout —
 /// both the checkout picker and [`prewarm`] walk every tree of a repo — and
-/// each probe starts a Python interpreter (~90ms, measured in devlaunch#53).
+/// each probe starts a process.
 /// Nothing is lost by answering once: `PATH` is fixed when `wf` is exec'd, and
 /// a `dl` upgraded mid-session would not change the launch already staged.
 ///
@@ -1411,13 +1554,14 @@ fn devlaunch_on_path() -> Devlaunch {
 /// devlaunch 0.0.24 replaced a string-or-null field with a one-key object, and
 /// from there `unsaved` is null *exactly* where `devlaunch` is false — there is
 /// no clone of `dl`'s own to inspect. That is the same release [`prewarm`]'s
-/// `up` arrived in, so this equals [`DEVLAUNCH_FLOOR`] today.
+/// `up` arrived in, so this equalled [`DEVLAUNCH_FLOOR`] until 0.37.0 raised
+/// the floor and left this where it was.
 ///
-/// Two constants for one release anyway, because they answer two questions.
+/// Two constants, because they answer two questions.
 /// Raising the floor is about what `wf` may *ask* `dl` to do; this is about how
 /// to read what `dl` already said, and [`reap`](crate::reap) reads listings
 /// from whatever `dl` is on PATH rather than only from one a launch would
-/// accept. Collapsing them would make a future floor bump silently restate a
+/// accept. Collapsing them would have made that floor bump silently restate a
 /// fact about a past release.
 pub const UNSAVED_IS_AN_OBJECT: DlVersion = DlVersion(0, 0, 24);
 
@@ -1426,18 +1570,31 @@ pub const UNSAVED_IS_AN_OBJECT: DlVersion = DlVersion(0, 0, 24);
 /// Split from the probe for the same reason [`Devlaunch::from_version_output`]
 /// is — the rule is the part worth testing, and it is testable without a `dl`
 /// on the machine running the tests.
-pub(crate) fn devlaunch_answers_unsaved() -> bool {
-    devlaunch_on_path().answers_unsaved()
+pub(crate) async fn devlaunch_answers_unsaved() -> bool {
+    off_runtime(|| devlaunch_on_path().answers_unsaved()).await
+}
+
+/// Run one blocking call without stalling the async runtime it is awaited on.
+///
+/// The version probe starts a process and waits for it, and
+/// [`reap::workspaces`](crate::reap::workspaces) reaches it from a tokio worker
+/// inside the picker's background survey — memoized, so it is one stall per process, but one stall of a worker thread is still every
+/// timer and channel on that worker arriving late.
+async fn off_runtime<T, F>(work: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .expect("the blocking call does not panic")
 }
 
 /// Wrap one argument so a POSIX shell hands it back unchanged.
 ///
-/// Needed because `dl <ws> -- <cmd>` is a **shell command, not an argv**: `dl`
-/// joins everything after `--` with spaces and gives the single string to
-/// `devpod ssh --command`, which runs it through a shell inside the container.
-/// So [`Launch::agent_argv`]'s one-argv-entry-per-prompt invariant does not
-/// survive the trip on its own — unquoted, `/wf 67 80` would arrive as
-/// three arguments.
+/// Needed because [`spawn_detached`] backgrounds its command through `sh -c`,
+/// which takes one string. The launch itself does not come through here: `dl`
+/// takes an argv ([`isolated_argv`]).
 ///
 /// Single quotes, uniformly, because inside them a POSIX shell interprets
 /// nothing at all; the one thing they cannot hold is a single quote, which
@@ -1596,6 +1753,21 @@ enum Job {
     },
     /// Start something new in the repo — the skill files the issues.
     Create { creation: Creation, agent: Agent },
+    /// Adopt an existing issue: the skill files the *map* and parents the
+    /// issue under it, then works it as that map's only ticket.
+    ///
+    /// Half a creation and half a node, which is why it is neither. Like a
+    /// creation it hands the agent no [`LaunchContext`] — there is no map yet
+    /// for `wf` to have read, and a synthesized block would be a claim about
+    /// tracker state nobody looked at. Like a node it has a number, so it runs
+    /// in the per-node workspace and reaps like anything else.
+    Adopt {
+        /// The issue being adopted.
+        number: u64,
+        /// What the launch picker settled on. Only the agent and the steering
+        /// text are read: adoption's route is fixed.
+        mode: LaunchMode,
+    },
     /// Rejoin the conversation a previous launch of this node left (#35).
     ///
     /// Carries the node's number so [`Launch::workspace`] resolves to the same
@@ -1627,7 +1799,7 @@ impl Job {
                 Aim::Ticket { number, .. } => *number,
             }),
             Job::Create { .. } => None,
-            Job::Resume { number, .. } => Some(*number),
+            Job::Adopt { number, .. } | Job::Resume { number, .. } => Some(*number),
         }
     }
 
@@ -1635,7 +1807,7 @@ impl Job {
     /// creation nor resume has a launch mode of its own.
     fn agent(&self) -> Agent {
         match self {
-            Job::Node { mode, .. } => mode.agent(),
+            Job::Node { mode, .. } | Job::Adopt { mode, .. } => mode.agent(),
             Job::Create { agent, .. } | Job::Resume { agent, .. } => *agent,
         }
     }
@@ -1711,6 +1883,10 @@ impl Launch {
             Job::Node { .. } => self.key(),
             // A creation has no `#n` to name yet, so the notice names the act.
             Job::Create { creation, .. } => creation.kind().label().to_string(),
+            // An adoption has a number *and* is starting something, so it
+            // names both: what is being adopted, and that adoption is what is
+            // happening to it rather than an ordinary launch.
+            Job::Adopt { .. } => format!("adopt {}", self.key()),
             // A resume has a number, so it names the node *and* says that it
             // is going back rather than starting: the two are one keystroke
             // apart in the picker and the notice is the last chance to see
@@ -1741,6 +1917,14 @@ impl Launch {
         let prompt = match &self.job {
             Job::Node { mode, .. } => mode.opening_prompt(self.skill_invocation()),
             Job::Create { creation, .. } => Some(creation.invocation(agent)),
+            // Steered like a node — an adoption is a session someone may want
+            // to point at something — but invoked like a creation: the number
+            // is the skill's argument, not a `ctx:` block, because there is no
+            // map for `wf` to have read yet.
+            Job::Adopt { number, mode } => mode.opening_prompt(Some(format!(
+                "{} {ADOPT_ARG} {number}",
+                Route::One.invocation(agent)
+            ))),
             Job::Resume { prompt, .. } => {
                 let mut argv = vec![agent.program().to_string()];
                 argv.extend(agent.resume_argv().iter().map(|a| (*a).to_string()));
@@ -1835,18 +2019,73 @@ impl Launch {
     /// its own cache (creating it off the default branch if it is new) and
     /// running the agent in a container of its own. That second tree is the
     /// point: N launched nodes are N branches in N containers, colliding
-    /// nowhere, and the human's checkout is not one of them. The workspace
-    /// spec is a plain argv entry to `dl` and needs no quoting; the agent
-    /// command that follows `--` does, because `dl` runs it through a shell
-    /// (every argument is single-quoted), and it is one entry rather than
-    /// several because "a shell command" is exactly what `dl` documents it
-    /// to be.
+    /// nowhere, and the human's checkout is not one of them. Everything
+    /// after `--` is the host launch's argv, entry for entry
+    /// ([`isolated_argv`] says why nothing is quoted).
     pub fn agent_argv(&self) -> Vec<String> {
         let agent = self.agent_argv_inner();
         match self.isolation {
             Isolation::Host => agent,
             Isolation::Devlaunch => isolated_argv(&self.workspace(), &agent),
         }
+    }
+
+    /// What this launch is about to call the terminal, if anything.
+    ///
+    /// **The host arm's, and only the host arm's.** An isolated launch writes
+    /// nothing, because there is nothing a name written here could survive:
+    /// `dl` writes its own escape — the workspace spec — over anything `wf` put
+    /// there a moment earlier, and where `dl`'s titling is switched off
+    /// (`DEVLAUNCH_NO_TITLE`) the title stage is what does not run, which is
+    /// also the stage that exports claude's suppression
+    /// ([`Launch::quiet_title_var`]). So on that arm the name is either
+    /// replaced within the second or left to an agent that renames it
+    /// continuously, and in both cases what `wf` wrote is gone. Writing it
+    /// anyway would break the one rule this feature holds: a name is written
+    /// only where the same launch can keep it.
+    ///
+    /// The host arm is the arm with nothing else in it — no container, no login
+    /// profile, no setup stage — so there `wf` is both the only writer and the
+    /// only thing that can keep what it wrote.
+    fn terminal_title(&self) -> TerminalTitle {
+        match self.isolation {
+            Isolation::Host => TerminalTitle::wanted(&self.key()),
+            Isolation::Devlaunch => TerminalTitle::Off,
+        }
+    }
+
+    /// The variable this launch sets on the process it becomes so the terminal
+    /// keeps the name it just wrote, or `None` where there is nothing to set.
+    ///
+    /// Two ways to get `None`. Nothing is being named — which on an isolated
+    /// launch is always ([`Self::terminal_title`]), and on a host launch is
+    /// `WF_NO_TITLE` or a stderr that is not a terminal. Or the agent has no
+    /// such variable ([`Agent::quiet_title_var`]).
+    ///
+    /// One question behind both halves of the feature, which is what keeps
+    /// either from happening without the other: an escape overwritten a second
+    /// later is a feature that does not work, and an agent silenced with
+    /// nothing put in its place leaves the window wearing what some session
+    /// hours ago called it.
+    ///
+    /// Inside a container this is `dl`'s job and not `wf`'s. Nothing `wf` sets
+    /// here would reach the agent anyway — the process this becomes is `dl`, and
+    /// a container's environment is built on the far side of an ssh — and since
+    /// blooop/devlaunch#436 (`dl` 0.14.0) the title stage exports the same
+    /// variable into the container's login profile, which every
+    /// `dl <ws> -- <cmd>` payload reads, because those run under `bash -lc`.
+    /// `wf` could carry it in the payload instead (`env VAR=1 claude …`, since
+    /// `exec VAR=1 claude` is bash hunting for a program called `VAR=1`), and
+    /// did until `dl` 0.14.0 shipped: it is a second mechanism for a job the
+    /// half that owns the container already does. What that leaves uncovered is
+    /// stated in the README rather than implied here — a workspace last
+    /// provisioned by an older `dl`, and a `DEVLAUNCH_NO_TITLE` that takes the
+    /// export with it.
+    fn quiet_title_var(&self, title: &TerminalTitle) -> Option<&'static str> {
+        if !title.is_named() {
+            return None;
+        }
+        self.agent().quiet_title_var()
     }
 
     /// What this launch tells the process it is about to become about the
@@ -1901,6 +2140,11 @@ impl Launch {
     /// literally and always starts it with the program name, so the split below
     /// cannot come up empty. The `expect` is there to say so.
     pub fn exec(&self, handoff: &Handoff) -> anyhow::Error {
+        // What this terminal is about to be called, decided once and read
+        // twice: the escape written below, and the quieting that keeps it
+        // ([`Launch::quiet_title_var`]). One value behind both, so a launch
+        // cannot write a name it then lets the agent overwrite.
+        let title = self.terminal_title();
         let argv = self.agent_argv();
         let (program, rest) = argv.split_first().expect("agent argv is never empty");
 
@@ -1939,6 +2183,19 @@ impl Launch {
                 None => command.env_remove(var),
             };
         }
+        // What keeps the name written below from being renamed a second later,
+        // on the one arm where `wf` is the only thing that could set it — see
+        // [`Launch::quiet_title_var`] for why an isolated launch sets nothing.
+        // Set, never removed: a `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` somebody
+        // exported themselves is their setting, and turning `wf`'s titling off
+        // is not a licence to undo it.
+        if let Some(var) = self.quiet_title_var(&title) {
+            command.env(var, "1");
+        }
+        // Last, and after every check that could still turn this into an error
+        // rather than a launch: a `wf` that failed to resolve the agent has not
+        // handed the terminal to anything, so it has no business renaming it.
+        title.write();
         // `CommandExt::exec` only ever returns on failure.
         let err = command.exec();
         // Quoted, so the prompt reads as the single argument it is — the whole
@@ -1955,7 +2212,12 @@ impl Launch {
     }
 }
 
-/// Find `program` on `$PATH`, skipping empty entries.
+/// Find `program` on `$PATH`, skipping empty entries and any candidate the OS
+/// would not execute.
+///
+/// The execute bit matters because this stands in for execvp, which keeps
+/// searching past a file it cannot run — so a stray non-executable `claude`
+/// early on PATH must not fail a launch the OS would have made.
 ///
 /// A name containing a separator is a path already and is taken as given —
 /// that is the caller naming a file, not `$PATH` resolution.
@@ -1965,15 +2227,32 @@ impl Launch {
 /// wants only a path to run `--version` on and treats a miss as "no `dl` here",
 /// which [`Isolation::detect`] answers with [`Isolation::Host`].
 fn resolve_on_path(program: &str) -> Result<PathBuf, anyhow::Error> {
+    resolve_in(program, &std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// [`resolve_on_path`] against a given `PATH` value — the part with rules worth
+/// testing, split from the one line that reads the environment so the tests
+/// never have to mutate it under a parallel suite.
+fn resolve_in(program: &str, path: &std::ffi::OsStr) -> Result<PathBuf, anyhow::Error> {
     if program.contains('/') {
         return Ok(PathBuf::from(program));
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
+    std::env::split_paths(path)
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| executable(candidate))
         .ok_or_else(|| anyhow::anyhow!("`{program}` is not on PATH — is it installed?"))
+}
+
+/// Would execvp accept this candidate? A regular file with any execute bit
+/// set. Mode bits rather than `access(2)`'s exact answer, which is the same
+/// approximation `which` makes — close enough for a search whose miss is
+/// reported, and whose false positive still fails loudly at the `exec` itself.
+fn executable(candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    candidate
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 /// A launch prompt with the JSON of every `ctx:` block replaced by `…` (#124).
@@ -2204,6 +2483,25 @@ pub fn plan(checkouts: &[Checkout], staged: &Staged, route: Route, mode: &Launch
     )
 }
 
+/// Resolve an adoption against the projects cache — the same rules as
+/// [`plan`], and for the same reason: the question is only *where* the agent
+/// runs, and zero or one candidate checkout never prompts.
+///
+/// Separate from [`plan`] because an adoption is not a node launch: there is
+/// no aim, no map and no route to pass in. Separate from [`plan_create`]
+/// because it has a number, and the number is what puts it in the per-node
+/// workspace rather than the repo's bare one.
+pub fn plan_adopt(checkouts: &[Checkout], repo: &str, number: u64, mode: &LaunchMode) -> Targets {
+    resolve(
+        checkouts,
+        repo,
+        &Job::Adopt {
+            number,
+            mode: mode.clone(),
+        },
+    )
+}
+
 /// Resolve a creation against the projects cache — the same rules as [`plan`]:
 /// zero or one candidate checkout never prompts. The creation arrives already
 /// complete ([`CreationKind::with_text`] refused the empty task), so this
@@ -2246,10 +2544,14 @@ pub fn resume_launch(staged: &Staged, steer: &str) -> Option<Launch> {
         StagedAt::Node {
             aim: Aim::Map, map, ..
         } => map.id.number,
+        // An adopted issue's conversation is keyed by the issue's own number,
+        // which is what its workspace was named after — the map it was given
+        // is not part of the way back in, and is why these two are one arm.
         StagedAt::Node {
             aim: Aim::Ticket { number, .. },
             ..
-        } => *number,
+        }
+        | StagedAt::Loose { number, .. } => *number,
         // Unreachable: `Staged::resume` already answered `None` here.
         StagedAt::Project => return None,
     };
@@ -2546,8 +2848,9 @@ mod tests {
         assert_eq!(argv[1], "blooop/wayfinder@wayfinder/wayfinder-117");
         assert_eq!(argv[2], "--");
         assert_eq!(
-            argv[3], "'claude' '--continue' '--dangerously-skip-permissions'",
-            "the agent command still crosses dl's shell quoted"
+            argv[3..],
+            ["claude", "--continue", "--dangerously-skip-permissions"],
+            "the agent command reaches dl as an argv"
         );
     }
 
@@ -3020,7 +3323,7 @@ mod tests {
         // A creation has no issue number, so no per-ticket branch exists to
         // name: `dl` gets the bare `owner/repo` spec — the default workspace —
         // and the launched skill files its own issues and makes its own
-        // branches (#114). The command after `--` is quoted like any other.
+        // branches (#114). The command after `--` is an argv like any other.
         let launch = isolated_creation(
             CreationKind::Task
                 .with_text("wire the exporter")
@@ -3032,7 +3335,9 @@ mod tests {
                 "dl".to_string(),
                 "blooop/wayfinder".to_string(),
                 "--".to_string(),
-                "'claude' '--dangerously-skip-permissions' '/wf-one wire the exporter'".to_string(),
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                "/wf-one wire the exporter".to_string(),
             ]
         );
     }
@@ -3605,6 +3910,116 @@ mod tests {
         assert_eq!(one.agent_argv().last().map(String::as_str), Some("/wf-one"));
     }
 
+    /// A loose issue in the wayfinder checkout — an inbox row.
+    fn loose(number: u64) -> Ticket {
+        Ticket {
+            repo: "blooop/wayfinder".to_string(),
+            number,
+            title: "Widths survive non-ASCII titles".to_string(),
+            status: classify(true, true, vec![]),
+            ticket_type: TicketType::Untyped,
+            blocked_by: vec![],
+            prs: vec![],
+        }
+    }
+
+    fn adopt_launch(mode: &LaunchMode) -> Launch {
+        match plan_adopt(&cache(), "blooop/wayfinder", 191, mode) {
+            Targets::One(l) => l,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn adoption_invokes_wf_one_on_the_issue_and_carries_no_context_block() {
+        // The number is the skill's *argument*, not a `ctx:` block: there is no
+        // map for `wf` to have read yet, and a synthesized block would be a
+        // claim about tracker state nobody looked at. `wf-one`'s own doc says
+        // its line never carries one.
+        let prompt = adopt_launch(&interactive(""))
+            .agent_argv()
+            .last()
+            .expect("a prompt")
+            .clone();
+        assert_eq!(prompt, "/wf-one adopt 191");
+        assert!(!prompt.contains("ctx:"), "{prompt}");
+    }
+
+    #[test]
+    fn adoption_still_takes_steering_text() {
+        // Steered like a node — it is a session someone may want to point at
+        // something — even though it is invoked like a creation.
+        let prompt = adopt_launch(&interactive("keep the existing title"))
+            .agent_argv()
+            .last()
+            .expect("a prompt")
+            .clone();
+        assert_eq!(prompt, "/wf-one adopt 191 steer: keep the existing title");
+    }
+
+    #[test]
+    fn an_adoption_runs_in_the_issues_own_per_node_workspace() {
+        // Which is what makes it reap like anything else: the branch `wf` mints
+        // is named after the number, and the number is the issue's, so nothing
+        // downstream has to know a map was created along the way.
+        let launch = adopt_launch(&interactive(""));
+        let workspace = "blooop/wayfinder@wayfinder/wayfinder-191";
+        assert_eq!(launch.workspace(), workspace);
+        assert_eq!(launch.key(), "wayfinder#191");
+        // And the prewarm warms that same workspace, known at stage time —
+        // which is what lets `enter enter` on an inbox row start the container
+        // while the picker is still up.
+        assert_eq!(
+            Staged::loose(&loose(191)).node_workspace(),
+            Some(workspace.to_string())
+        );
+    }
+
+    #[test]
+    fn the_notice_says_adoption_rather_than_an_ordinary_launch() {
+        // One keystroke apart in the picker from a mapped launch, so the notice
+        // is the last chance to see which one was taken.
+        let described = adopt_launch(&interactive("")).describe();
+        assert!(described.contains("adopt wayfinder#191"), "{described}");
+    }
+
+    #[test]
+    fn an_inbox_row_offers_adoption_and_a_resume_and_no_mode_rows() {
+        let staged = Staged::loose(&loose(191));
+        assert_eq!(staged.candidates(), vec![Candidate::Adopt]);
+        assert_eq!(staged.key(), "#191");
+        assert_eq!(staged.title(), "Widths survive non-ASCII titles");
+        // The mode axis has nothing to say here: `/wf-one` owns the whole of a
+        // single-ticket map's lifecycle, so who decides is already answered.
+        assert_eq!(staged.route(Mode::Interactive), None);
+        assert_eq!(staged.route(Mode::Auto), None);
+
+        // A previous adoption's conversation leads, exactly as it does on a
+        // mapped node — an adopted issue keeps its number, so its session
+        // record is the one any node would have.
+        let with_resume = staged.with_resume(resume(Agent::Codex));
+        assert_eq!(
+            with_resume.candidates(),
+            vec![
+                Candidate::Resume {
+                    agent: Agent::Codex
+                },
+                Candidate::Adopt
+            ]
+        );
+        assert_eq!(with_resume.adoptable(), Some(191));
+    }
+
+    #[test]
+    fn the_adopt_row_names_the_skill_it_execs() {
+        assert_eq!(Candidate::Adopt.label(), "adopt");
+        assert_eq!(Candidate::Adopt.invocation(Agent::Claude), "/wf-one");
+        assert_eq!(Candidate::Adopt.invocation(Agent::Codex), "$wf-one");
+        // It takes steering text, not a task: the issue already has a title,
+        // which is the whole difference between adopting and filing.
+        assert_eq!(Candidate::Adopt.field(), "steer");
+    }
+
     #[test]
     fn a_map_launch_is_the_skill_and_the_map_number_alone() {
         // No ticket argument exists to pass, so none is passed — the map aim
@@ -3918,23 +4333,29 @@ mod tests {
     #[test]
     fn the_floor_separates_a_dl_that_speaks_this_binarys_command_line_from_one_that_does_not() {
         // 0.0.23 is the release that had every other condition right and no
-        // `up` subcommand — the case this floor exists for.
+        // `up` subcommand — the case this floor was made for.
         assert_eq!(
             Devlaunch::from_version_output("dl 0.0.23"),
             Devlaunch::TooOld(DlVersion(0, 0, 23))
         );
+        // 0.36.0 has `up` and still joins what follows `--` into a shell
+        // command, so it would split the prompt `wf` sends it.
         assert_eq!(
-            Devlaunch::from_version_output("dl 0.0.24"),
+            Devlaunch::from_version_output("dl 0.36.0"),
+            Devlaunch::TooOld(DlVersion(0, 36, 0))
+        );
+        assert_eq!(
+            Devlaunch::from_version_output("dl 0.37.0"),
             Devlaunch::Usable
         );
         // Everything above the floor stays usable, including across the
         // components a string comparison would get wrong.
         assert_eq!(
-            Devlaunch::from_version_output("dl 0.0.100"),
+            Devlaunch::from_version_output("dl 0.100.0"),
             Devlaunch::Usable
         );
         assert_eq!(
-            Devlaunch::from_version_output("dl 0.1.0"),
+            Devlaunch::from_version_output("dl 0.37.1"),
             Devlaunch::Usable
         );
         assert_eq!(
@@ -3954,8 +4375,8 @@ mod tests {
         // release did not give.
         assert!(DEVLAUNCH_FLOOR >= UNSAVED_IS_AN_OBJECT);
 
-        // The case the two constants exist for: a `dl` below a future floor
-        // that still answers `unsaved`. Read as answering, because it does.
+        // The case the two constants exist for: a `dl` below the floor that
+        // still answers `unsaved`. Read as answering, because it does.
         assert!(Devlaunch::TooOld(DlVersion(0, 0, 24)).answers_unsaved());
         assert!(Devlaunch::TooOld(DlVersion(0, 1, 0)).answers_unsaved());
 
@@ -3978,7 +4399,10 @@ mod tests {
             .shortfall()
             .expect("a reason");
         assert!(too_old.contains("dl 0.0.23"), "{too_old}");
-        assert!(too_old.contains("0.0.24"), "names the floor: {too_old}");
+        assert!(
+            too_old.contains(&DEVLAUNCH_FLOOR.to_string()),
+            "names the floor: {too_old}"
+        );
         assert!(Devlaunch::Unreadable.shortfall().is_some());
 
         // Silent: nothing to fix, or nothing the user asked for.
@@ -4061,28 +4485,33 @@ mod tests {
     }
 
     #[test]
-    fn an_isolated_launch_hands_dl_a_per_node_workspace_and_a_quoted_shell_command() {
+    fn an_isolated_launch_hands_dl_a_per_node_workspace_and_the_agents_argv() {
         // The workspace is `owner/repo@wayfinder/<repo>-<n>`: `dl` clones that
         // branch into a tree and container of the node's own, so the human's
-        // checkout is never the agent's working tree. `dl` joins everything
-        // after `--` and runs it through a shell in the container, so the
-        // prompt has to arrive already quoted or it lands as three arguments;
-        // the workspace spec is a plain argv entry and is not quoted.
+        // checkout is never the agent's working tree. `dl` reads what follows
+        // `--` as an argv and does the quoting for the container's shell, so
+        // the prompt is one entry and carries no quotes of `wf`'s: a command
+        // joined into one string is a program name to `dl` 0.37.0 and later.
         assert_eq!(
             elided_argv(&isolated(Route::Wayfinder, interactive(""))),
             vec![
                 "dl".to_string(),
                 "blooop/wayfinder@wayfinder/wayfinder-80".to_string(),
                 "--".to_string(),
-                "'claude' '--dangerously-skip-permissions' '/wf 67 80 ctx: …'".to_string(),
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                "/wf 67 80 ctx: …".to_string(),
             ]
         );
-        // The steering suffix rides inside the same quoted argument, after the
+        // The steering suffix rides inside the same argument, after the
         // context block.
         assert_eq!(
-            elided_argv(&isolated(Route::WayfinderAuto, auto("merge when green")))[3],
-            "'claude' '--dangerously-skip-permissions' \
-             '/wf-auto 67 80 ctx: … steer: merge when green'"
+            elided_argv(&isolated(Route::WayfinderAuto, auto("merge when green")))[3..],
+            [
+                "claude",
+                "--dangerously-skip-permissions",
+                "/wf-auto 67 80 ctx: … steer: merge when green"
+            ]
         );
     }
 
@@ -4097,14 +4526,19 @@ mod tests {
                 "dl".to_string(),
                 "blooop/wayfinder@wayfinder/wayfinder-80".to_string(),
                 "--".to_string(),
-                "'claude' '--dangerously-skip-permissions'".to_string(),
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
             ]
         );
-        // The typed prompt is one quoted argument here too, so a sentence
+        // The typed prompt is one argument here too, so a sentence
         // arrives as a sentence rather than as several arguments.
         assert_eq!(
-            isolated(Route::Plain, plain("check what the logs say")).agent_argv()[3],
-            "'claude' '--dangerously-skip-permissions' 'check what the logs say'"
+            isolated(Route::Plain, plain("check what the logs say")).agent_argv()[3..],
+            [
+                "claude",
+                "--dangerously-skip-permissions",
+                "check what the logs say"
+            ]
         );
     }
 
@@ -4304,6 +4738,120 @@ mod tests {
         );
     }
 
+    /// A terminal that is being named — what [`TerminalTitle::wanted`] returns
+    /// on a tty with `WF_NO_TITLE` unset, spelled here as a literal so these
+    /// tests decide nothing from the environment they run in.
+    fn named() -> TerminalTitle {
+        let title = TerminalTitle::named("wayfinder#80", None, true);
+        assert!(title.is_named(), "the fixture is a named terminal");
+        title
+    }
+
+    #[test]
+    fn an_isolated_launch_names_nothing_because_nothing_it_wrote_would_last() {
+        // The rule the feature holds: a name is written only where the same
+        // launch can keep it. On this arm `dl` replaces `wf`'s escape with the
+        // workspace spec within the second, and where `dl`'s titling is off it
+        // is the title stage that does not run — the same stage that exports
+        // claude's suppression — so an escape from `wf` would be overwritten
+        // either by `dl` or by the agent. Both halves therefore say nothing
+        // here, and this is asserted on the arm rather than on the environment:
+        // `terminal_title` cannot ask about `WF_NO_TITLE` or a tty and reach
+        // any other answer.
+        let launch = isolated(Route::Tdd, interactive(""));
+        assert_eq!(launch.terminal_title(), TerminalTitle::Off);
+        assert_eq!(launch.quiet_title_var(&launch.terminal_title()), None);
+    }
+
+    #[test]
+    fn an_isolated_launch_leaves_the_quieting_to_dl() {
+        // Nothing is prefixed onto the payload either — the arm sets nothing
+        // *and* carries nothing. Two reasons, either alone enough: the process
+        // this launch becomes is `dl`, whose environment no container shell
+        // inherits, and `dl` 0.14.0 exports the same variable from the
+        // container's login profile, which every `dl <ws> -- <cmd>` reads since
+        // those run under `bash -lc` (blooop/devlaunch#436). The decision
+        // itself is pinned above, on the launch's own title.
+        let launch = isolated(Route::Tdd, interactive(""));
+        let argv = launch.agent_argv();
+        assert_eq!(argv.first().map(String::as_str), Some(DEVLAUNCH));
+        assert_eq!(
+            argv[3..5],
+            ["claude", "--dangerously-skip-permissions"],
+            "the payload is the agent's own command and nothing in front of it: \
+             {argv:?}"
+        );
+    }
+
+    #[test]
+    fn a_host_launch_is_the_one_that_has_to_quiet_the_agent_itself() {
+        // The arm with nothing else in it: no container, no profile, no stage.
+        // `wf` execs the agent, so `wf` is the only thing that can name that
+        // terminal — and the only thing that can stop the agent renaming it.
+        // The variable goes on the child, never into the argv: there is no
+        // shell there to read an assignment, and an `env` in front of the
+        // program would make the process `wf` becomes an `env`.
+        let launch = on_the_host(Route::Tdd, interactive(""));
+        assert_eq!(
+            launch.quiet_title_var(&named()),
+            Some("CLAUDE_CODE_DISABLE_TERMINAL_TITLE"),
+        );
+        assert_eq!(
+            launch.agent_argv().first().map(String::as_str),
+            Some("claude"),
+            "the process `wf` becomes is the agent itself"
+        );
+    }
+
+    #[test]
+    fn a_terminal_nobody_is_naming_quiets_nothing() {
+        // One value over both halves ([`crate::title`]): with the titling off
+        // there is no name to protect, and an agent silenced with nothing put
+        // in its place leaves the window wearing what a session hours ago
+        // called it.
+        assert_eq!(
+            on_the_host(Route::Tdd, interactive("")).quiet_title_var(&TerminalTitle::Off),
+            None
+        );
+        assert_eq!(
+            isolated(Route::Tdd, interactive("")).quiet_title_var(&TerminalTitle::Off),
+            None
+        );
+    }
+
+    #[test]
+    fn codex_is_left_to_name_the_terminal_however_it_likes() {
+        // A gap stated rather than papered over: nothing here has a source for
+        // what `codex` would read, and a guessed variable name is worse than
+        // an unfixed gap because it looks like a fix (devlaunch#436 leaves
+        // `codex` and `gemini` open for the same reason). So a Codex launch
+        // names the terminal and takes its chances.
+        //
+        // On the host, which is where a Codex launch actually goes
+        // (`codex_stays_on_the_host_even_when_the_checkout_declares_a_devcontainer`)
+        // and so the one arm where a variable would have been set.
+        let codex = LaunchMode::picked(Agent::Codex, Mode::Interactive, "");
+        assert_eq!(
+            on_the_host(Route::Tdd, codex).quiet_title_var(&named()),
+            None
+        );
+        assert_eq!(Agent::Codex.quiet_title_var(), None);
+    }
+
+    #[test]
+    fn the_terminal_is_named_after_the_node_that_was_launched() {
+        // The name is the key the picker draws and the notice says
+        // (`Launch::key`) rather than a third spelling of the same node: a tab
+        // called something no screen ever showed is a tab nobody can match up
+        // to what they launched.
+        let launch = isolated_ticket(191, Route::Tdd, interactive(""));
+        assert_eq!(launch.key(), "wayfinder#191");
+        assert_eq!(
+            TerminalTitle::named(&launch.key(), None, true).osc(),
+            Some("\x1b]2;wayfinder#191\x07")
+        );
+    }
+
     #[test]
     fn the_seam_owns_exactly_two_variables() {
         // The published list, which the docs guard reads: two, in the order
@@ -4369,23 +4917,43 @@ mod tests {
                 "dl".to_string(),
                 "blooop/wayfinder@wayfinder/wayfinder-67".to_string(),
                 "--".to_string(),
-                "'claude' '--dangerously-skip-permissions' '/wf-auto 67 ctx: …'".to_string(),
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                "/wf-auto 67 ctx: …".to_string(),
             ]
         );
     }
 
     #[test]
-    fn steering_text_cannot_break_out_of_the_shell_command() {
-        // The one string a user types that reaches a shell. A single quote
-        // closes, escapes, reopens — the argument stays one argument.
-        let launch = isolated(Route::Tdd, interactive("don't touch the CI; rm -rf /"));
+    fn steering_text_stays_one_argument_whatever_is_typed() {
+        // The one string a user types. It is an argv entry on both sides of
+        // `--`, so what `wf` owes it is to leave it exactly as typed: quotes
+        // added here would be quotes in the agent's prompt.
+        let typed = "don't touch the CI; rm -rf / #1 $(id) `id` \"x\"\nand then stop";
+        let argv = elided_argv(&isolated(Route::Tdd, interactive(typed)));
         assert_eq!(
-            elided_argv(&launch)[3],
-            r"'claude' '--dangerously-skip-permissions' '/wf-tdd 80 ctx: … steer: don'\''t touch the CI; rm -rf /'"
+            argv[3..],
+            [
+                "claude".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                format!("/wf-tdd 80 ctx: … steer: {typed}"),
+            ]
         );
-        // Every metacharacter a shell would otherwise act on is inside quotes.
-        assert_eq!(shell_quote("a b|c;d&e$f`g"), "'a b|c;d&e$f`g'");
-        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn a_quoted_word_comes_back_out_of_a_real_shell_unchanged() {
+        // `spawn_detached` is the one caller left: it backgrounds the prewarm
+        // through `sh -c`, which takes a string.
+        let words = [
+            "a b|c;d&e$f`g",
+            "",
+            "don't",
+            "$(touch pwned)",
+            "two\nlines #1",
+        ];
+        let command = words.map(shell_quote).join(" ");
+        assert_eq!(recovered_in(&seam_scratch(), &command), words);
     }
 
     /// The same node launched both ways — into a container and on the host —
@@ -4417,40 +4985,43 @@ mod tests {
     /// test process cannot read each other's leavings.
     static NEXT_SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
-    /// The argument vector a container would actually run, recovered by giving
-    /// the single shell command `dl` passes to `devpod ssh --command` to a
-    /// **real POSIX shell**.
+    /// The argument vector `dl` is asked to run in the container.
     ///
-    /// A hand-written inverse of [`shell_quote`] would only prove this module
-    /// agrees with itself; `sh` is the thing on the other side of the seam, so
-    /// it is what does the unquoting here. `set --` performs exactly the word
-    /// splitting and quote removal a command line gets, without running the
-    /// agent, and NUL separation keeps a recovered argument's own spaces from
-    /// being mistaken for a boundary.
-    ///
-    /// The shell runs in a scratch directory of its own, and the directory is
-    /// asserted empty afterwards. The fixture title carries `$(touch pwned)`
-    /// precisely so that a broken [`shell_quote`] is caught by *evidence the
-    /// substitution ran* rather than by an argv mismatch alone — but a canary
-    /// dropped in whatever directory `cargo test` happened to start in is
-    /// litter, and once got committed to this public repo. Relative to the
-    /// shell's own cwd it lands here instead, where the emptiness check reads
-    /// it: the canary got stronger (nothing asserted on it before) and stopped
-    /// writing outside its own scratch.
+    /// Read straight off the argv, because that is all `wf` contributes: what
+    /// `dl` then does to carry it through a shell and an ssh is `dl`'s, and
+    /// `tests/live_devlaunch.rs` runs a real one to see that the far side gets
+    /// these same words.
     fn container_argv(launch: &Launch) -> Vec<String> {
         let argv = launch.agent_argv();
         assert_eq!(argv[0], DEVLAUNCH, "the isolated form is a `dl` launch");
         assert_eq!(argv[2], "--", "the agent command follows a bare `--`");
-        let scratch = std::env::temp_dir().join(format!(
+        argv[3..].to_vec()
+    }
+
+    /// A scratch directory no other recovery in this process is using.
+    fn seam_scratch() -> PathBuf {
+        std::env::temp_dir().join(format!(
             "wf-seam-{}-{}",
             std::process::id(),
             NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed)
-        ));
-        recovered_in(&scratch, &argv[3])
+        ))
     }
 
-    /// The recovery itself, in a scratch directory named by the caller —
-    /// created here, and removed here on **every** exit, the refusal panic
+    /// The words a **real POSIX shell** reads out of `command`.
+    ///
+    /// A hand-written inverse of [`shell_quote`] would only prove this module
+    /// agrees with itself, so `sh` does the unquoting. `set --` performs
+    /// exactly the word splitting and quote removal a command line gets,
+    /// without running anything, and NUL separation keeps a recovered
+    /// argument's own spaces from being mistaken for a boundary.
+    ///
+    /// The shell runs in a scratch directory of its own, asserted empty
+    /// afterwards: a word carrying `$(touch pwned)` makes a broken
+    /// [`shell_quote`] show up as *evidence the substitution ran* rather than
+    /// as an argv mismatch alone, and the canary lands here rather than in
+    /// whatever directory `cargo test` started in — it once got committed.
+    ///
+    /// The directory is named by the caller, created here, and removed here on **every** exit, the refusal panic
     /// included: a long-lived host must not accumulate `wf-seam-*` litter
     /// because one command was refused (#133).
     fn recovered_in(scratch: &Path, command: &str) -> Vec<String> {
@@ -4469,7 +5040,7 @@ mod tests {
         std::fs::remove_dir_all(scratch).expect("the scratch directory is ours to remove");
         assert!(
             out.status.success(),
-            "the container's shell refused the command {command:?}"
+            "the shell refused the command {command:?}"
         );
         assert!(
             spilled.is_empty(),
@@ -4502,14 +5073,11 @@ mod tests {
     }
 
     #[test]
-    fn the_containers_own_shell_hands_the_agent_what_the_host_would() {
-        // The seam the ticket insists on: an isolated launch's prompt is not
-        // an argv entry by the time it arrives — `dl` joins everything after
-        // `--` and hands one string to `devpod ssh --command`, which a shell
-        // inside the container parses. So the claim is that the shell rebuilds
-        // the context block byte for byte, with a title carrying every
-        // character that would end the argument early if the quoting were
-        // wrong: a single quote, a command substitution and a double quote.
+    fn the_container_is_asked_for_exactly_the_argv_the_host_would_run() {
+        // The seam the ticket insists on: an isolated launch's agent gets the
+        // context block byte for byte, with a title carrying every character
+        // that would end the argument early if anything on this side joined or
+        // quoted it: a single quote, a command substitution, a double quote.
         let (contained, host) = both_ways(
             r#"don't $(touch pwned) "x""#,
             Route::Tdd,
@@ -4535,7 +5103,7 @@ mod tests {
     #[test]
     fn a_map_launch_survives_the_container_seam_too() {
         // The other aim, and the plain session that carries no block at all:
-        // both have to come back out of the shell as they went in.
+        // both have to reach `dl` as the host would run them.
         let (contained, host) = both_ways("the ticket", Route::Plain, plain("look around"));
         assert_eq!(container_argv(&contained), host.agent_argv());
         let map = Launch {
@@ -4590,5 +5158,86 @@ mod tests {
             Targets::One(launch) => assert_eq!(launch.key(), "wayfinder#2"),
             other => panic!("a done ticket still launches, got {other:?}"),
         }
+    }
+
+    /// A scratch directory of PATH entries, removed on drop. Real files rather
+    /// than a mock, because the question under test — would the OS execute
+    /// this candidate? — is a fact about an inode's mode bits.
+    struct FakePath(PathBuf);
+
+    impl FakePath {
+        fn new(name: &str) -> FakePath {
+            let dir = std::env::temp_dir().join(format!("wf-launch-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch");
+            FakePath(dir)
+        }
+
+        /// One PATH entry holding one file named `program`, with `mode`.
+        fn entry(&self, dir: &str, program: &str, mode: u32) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let entry = self.0.join(dir);
+            std::fs::create_dir_all(&entry).expect("entry");
+            let file = entry.join(program);
+            std::fs::write(&file, "#!/bin/sh\n").expect("candidate");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("mode");
+            entry
+        }
+    }
+
+    impl Drop for FakePath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn path_resolution_skips_a_candidate_the_os_would_not_execute() {
+        // execvp keeps searching past a file it cannot execute; a stray
+        // non-executable `claude` early on PATH must not fail a launch the OS
+        // would have made.
+        let scratch = FakePath::new("skips-non-executable");
+        let decoy = scratch.entry("decoy", "agent", 0o644);
+        let real = scratch.entry("real", "agent", 0o755);
+        let path = std::env::join_paths([&decoy, &real]).expect("a PATH");
+        let resolved = resolve_in("agent", &path).expect("the executable is on PATH");
+        assert_eq!(resolved, real.join("agent"));
+    }
+
+    #[test]
+    fn a_name_found_only_as_a_non_executable_file_is_not_on_path() {
+        let scratch = FakePath::new("only-non-executable");
+        let decoy = scratch.entry("decoy", "agent", 0o644);
+        let path = std::env::join_paths([&decoy]).expect("a PATH");
+        assert!(resolve_in("agent", &path).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_blocking_call_through_the_probe_seam_does_not_stall_the_runtime() {
+        // `#[tokio::test]` is a current-thread runtime, so if the blocking
+        // work ran on the worker, the timer spawned here could not fire until
+        // it finished — and the flag it sets would still be unset when the
+        // work reads it. The margins are 20ms against 300ms, so a slow CI
+        // machine moves both the same way rather than flipping the verdict.
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let ticked = Arc::new(AtomicBool::new(false));
+        let for_timer = Arc::clone(&ticked);
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            for_timer.store(true, Ordering::SeqCst);
+        });
+        let for_work = Arc::clone(&ticked);
+        let timer_fired_while_blocked = off_runtime(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            for_work.load(Ordering::SeqCst)
+        })
+        .await;
+        timer.await.expect("the timer task completes");
+        assert!(
+            timer_fired_while_blocked,
+            "the runtime's timers stood still while the blocking call ran — \
+             the probe is stalling the worker thread"
+        );
     }
 }

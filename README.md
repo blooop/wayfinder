@@ -12,15 +12,13 @@ pixi global install -c https://prefix.dev/blooop -c conda-forge wf
 ```
 
 The package declares **one** run dependency:
-[`devlaunch`](https://github.com/blooop/devlaunch) `>=0.0.24`, so
+[`devlaunch`](https://github.com/blooop/devlaunch) `>=0.37.0`, so
 `pixi global install wf` is enough to get the agent running inside your repos'
 devcontainers ([Isolation](#isolation-claude-runs-in-the-repos-devcontainer)).
 That is the one thing `wf` will not leave to PATH, because isolation is not an
 error path: with no `dl` a launch silently runs on the host instead, so the
 container half of the binary would be invisibly absent rather than loudly
-missing. It costs python and devpod in the environment — roughly 370 MB once per
-machine, and ~85 MB for a second environment that wants it, since pixi hardlinks
-the rest from its package cache.
+missing. It costs devpod in the environment — roughly 150 MB.
 
 Everything else `wf` finds on PATH and says so plainly when it is missing,
 rather than dragging second copies into its own environment. It wants an
@@ -67,8 +65,11 @@ Every name carries the `wf` prefix because both `~/.claude/skills` and
 you have. Unprefixed, `tdd` and `review` are names `wf` would *squat on* rather
 than merely occupy: while it held one, you could not have your own. `wf skills
 install` clears the links an older `wf` left under its old names, and touches
-nothing else — it removes a link only when the link points into a `wf` bundle,
-so a skill of yours can never match however dead it looks.
+nothing else — it removes a link only where the link points at something nothing
+but `wf` writes: the copy below, or a path ending `share/wf/skills`, which is
+`wf`'s own packaging layout. A skill of yours can never match however dead it
+looks, and neither can one of yours that `wf` was merely *pointed at*: a link
+into whatever directory `WF_SKILLS_DIR` names is not evidence `wf` wrote it.
 
 `wf skills install` **symlinks**, so a name under either skills directory is
 `wf`'s only when `wf` put it there and a real directory can go on meaning
@@ -76,6 +77,15 @@ so a skill of yours can never match however dead it looks.
 `~/.claude/wf-skills` and `~/.codex/wf-skills`, **copies** of the package's
 bundle kept beside their links, reached *relatively* —
 `wf-tdd -> ../wf-skills/wf-tdd`.
+
+The copy directory is held to the same rule as a name under `skills/`, and it
+has to be, because `wf` *prunes* it — anything in there that this build does not
+ship is a leftover of an older one. So it prunes only a `wf-skills` it can show
+it made, by the record it writes inside it when it creates it. Find one already
+there carrying no such record — a directory or a link into your dotfiles, made
+by you or by another tool — and `wf skills install` reports it and stops, having
+written nothing anywhere, and every launch leaves it alone too. Move it aside
+and run the install again.
 
 That indirection exists for containers. An isolated Claude launch
 ([Isolation](#isolation-claude-runs-in-the-repos-devcontainer)) mounts your
@@ -242,6 +252,11 @@ maps as clusters beneath.
   ▌ wayfinder · the general dev-process tree  ○2  ◐1
     ○ #134 The manager hands pointers, never readings [build]
     ○ #133 The ctx handoff's guards don't yet guard   [build]
+
+  ▌ wayfinder · yours or unclaimed  ○1  ◍2
+    ○ #207 Widen the count line
+    ◍ #190 A red live or scheduled run files an issue [build]  ⇄ PR#202 open ✓
+    ◍ #191 Widths survive non-ASCII titles            [build]  ⇄ PR#203 open ✓
 ```
 
 **Outside one** it opens on the **project list** — every registered repo, most
@@ -304,8 +319,9 @@ pattern) is **one** project: they are two places it can run, and they share its
 maps, so the project's stamp is the newest of theirs.
 
 Every registered repo is a row on the project list, mapped or not. A repo with
-no open `wayfinder:map` simply has no clusters on its screen — its own row is
-still there, and is where its first map gets charted (see
+no open `wayfinder:map` has no *map* clusters on its screen — it may still have
+an [inbox](#the-inbox-issues-no-map-claims) — and its own
+row is still there, which is where its first map gets charted (see
 [Launching](#launching)).
 
 **Every open map renders as its own cluster** — a `▌ repo · map title` header
@@ -320,6 +336,88 @@ touched most recently sits at the top, and a map whose every ticket is done
 sinks to the bottom however fresh it is — it is history, not work. Maps with
 equal (or unreadable) timestamps fall back to `repo`, then map number, so the
 order never shuffles between frames.
+
+### The inbox: issues no map claims
+
+A repo's screen ends with one more cluster, `▌ repo · yours or unclaimed`,
+holding **every open issue in that repo that is yours or nobody's and is not on
+a map**. It is read once at startup alongside the map search, neither waiting
+on the other.
+
+**Yours or nobody's, not every open issue**, and that is the shape of the
+feature rather than a filter on it. A repo's whole open issue list is not
+curated — dependabot, other people's work in flight, stale requests — and
+pouring it in would not make a bigger `wf`, it would bury the charted maps
+under a worse `gh issue list`. Dropping *somebody else's* issues leaves the set
+you could actually pick up.
+
+The header is in the vocabulary the rows already use: an assigned issue is
+**claimed** (`◐`) and an unassigned one is on the **frontier** (`○`), so
+"unclaimed" is what this screen already means by an open issue nobody has
+taken. The heading says what is in the cluster, not how it was found.
+
+**It costs two searches and one round trip.** GitHub issue search has no `OR` —
+qualifiers `AND` together, so `assignee:@me no:assignee` is a contradiction
+matching nothing. So `assignee:@me` and `no:assignee` are two searches, aliased
+into a single GraphQL query sharing one fragment for the selection. They are
+disjoint by construction (an issue cannot be both), so nothing needs
+deduplicating between them, and a row's status comes from its own `assignees`
+field rather than from which half found it.
+
+**Map issues are dropped from it.** A map is an open issue with nobody
+assigned, so `no:assignee` finds every map in every repo asked about — and a
+map is a cluster *header* on this screen. Without that drop, every header would
+also appear as a row of the inbox below it.
+
+**It sorts after every map, however fresh it is** — below finished maps too.
+That is the one ordering key that is not about recency: a map is work somebody
+charted, the inbox is work that merely exists, and an issue touched this
+morning must not push the charted half of the screen down. Everything else
+about it is an ordinary cluster: the same stage glyphs, the same PR badges, the
+same fuzzy-find, the same `←`/`→` depth navigation.
+
+**Its rows are in date order, newest first** — where a map's rows are ordered
+by what taking them unlocks and then by number. A map's numbers are the order
+its author charted it in, so they mean something; an inbox is a pile with no
+author, and ascending number order would put the oldest issue in the repo at
+the top. A row whose timestamp did not parse sorts last rather than being
+guessed into place. `sort:updated-desc` is on both searches for the same
+reason: one page of 100 spans every repo, so the rows worth keeping are the
+ones something just happened to.
+
+**A map claims its own rows out of it.** An issue you have claimed on a map
+matches `assignee:@me` too, so it is in both answers — and it belongs on the
+map, where its blockers and its leverage are. The inbox is therefore *derived*:
+the raw reading is kept and the maps are subtracted from it on every arrival,
+so a map landing late takes its rows with it, and a map whose fetch **failed**
+leaves its rows visible in the inbox rather than nowhere at all. An inbox left
+with no rows is dropped entirely — a heading over nothing says nothing.
+
+**A failed read says so.** Three things look identical on screen — nothing is
+assigned to you, everything assigned is already claimed by a map, and the query
+never answered — because an empty inbox draws no heading at all. So a failure
+puts `· inbox unread` on the count line. Nothing retries it: that is the final
+word for the run, and running `wf` again is the way to ask.
+
+**The header is a place to stand, not a node.** A map's header launches because
+there is an issue behind it; the inbox's is a heading over rows that each have
+their own issue, so `enter` on it says so instead of inventing a target.
+
+**Adoption waits while the map picture is incomplete.** The inbox is only as
+trustworthy as the maps are complete, and a row a *missing* map would have
+claimed is still drawn — so while any map of that repo is still out, or any
+failed, `enter` on a loose row refuses and says which. Adopting a ticket that
+already has a map would file a second one and reparent the issue under it, and
+GitHub allows an issue exactly one parent, so the map it was charted on would
+silently lose it. `wf-one adopt` asks the tracker for the issue's parent before
+filing anything, because this reading can be stale for reasons no local state
+shows.
+
+**The project list leaves the inbox out of its counts** — `· 2 maps` counts
+maps, and the stage rollup beside it is the maps' — because that list is drawn
+before you enter anything and its glyphs are there to say how much *charted*
+work is moving. An inbox of thirty assigned issues would render `◐30` over
+every repo and drown the two or three glyphs that were the point.
 
 **The default screen is the leverage view**: each cluster shows its takeable
 tickets (frontier and claimed), sorted by how many open tickets each one
@@ -709,6 +807,45 @@ there are no launch rows, and `enter` with an empty `task` field refuses on the
 count line rather than filing something blank. Which is why the creating default
 is safe: `enter enter` on a fresh screen does nothing at all.
 
+### Adopting: an inbox row gets a map of its own
+
+`enter` on a row of the [inbox](#the-inbox-issues-no-map-claims)
+offers exactly one thing:
+
+```
+┌ launch Claude · blooop/wayfinder · #191 Widths survive non-ASCII titles ┐
+│                                                                         │
+│  ▶ adopt         /wf-one   put it under a map of its own, then build it │
+│                                                                         │
+│    steer  █                                                             │
+│                                                                         │
+│  enter launch · ←/→ agent · ↑/↓ pick · type to fill · esc cancel        │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+`wf-one` files a **map** and parents the existing issue under it, then runs the
+ordinary `wf-tdd` → gate → `wf-review` lifecycle on it. Nothing is created that
+you have to name — the issue already has a title, which is the whole difference
+between adopting and filing, and why this row takes no `task` field.
+
+**Why a map at all**, rather than launching the issue where it stands: the
+lifecycle needs somewhere to keep its breadcrumbs and its handoff, and every
+`/wf` route takes a map as its first argument. That requirement is not an
+accident to route around — it is what makes a run resumable across sessions. So
+adoption gives the issue the one thing it is missing and hands it to the path
+that already works, which is why `wf`'s launch contract needed no widening for
+any of this.
+
+**There is no mode axis on this row.** `wf-one` owns the whole of a
+single-ticket map's lifecycle and decides the small things alone, so "who
+decides" is already answered by the route rather than being a row to pick.
+
+The adoption runs in the issue's own per-node workspace —
+`wayfinder/<short-repo>-<n>`, exactly as any launch of that number would — so it
+prewarms like any node, resumes like any node, and
+[`wf reap`](#wf-reap--clearing-away-finished-tickets) clears it away like any
+node. Nothing downstream has to know a map was created along the way.
+
 ### `mid`: which questions are worth asking
 
 The mode rows are one axis — who decides — and its two ends were the only
@@ -839,6 +976,7 @@ on what was found — which is what makes the create path work on the first fram
 | anything | any unfinished stage | mid | `<sigil>wf-mid <map> [<n>]` |
 | anything | any unfinished stage | auto | `<sigil>wf-auto <map> [<n>]` |
 | anything | any unfinished stage | plain | the selected agent, with no skill; anything typed is the whole prompt |
+| an inbox row | any unfinished stage | adopt | `<sigil>wf-one adopt <n>` |
 | a project row | — | new task | `<sigil>wf-one <task>` |
 | a project row | — | new map | `<sigil>wf [<seed>]` |
 | a project row | — | new map, mid | `<sigil>wf-mid [<seed>]` |
@@ -1016,30 +1154,34 @@ it runs on the host exactly as it always has:
 
 1. the checkout declares one of those two configs,
 2. `dl` is on PATH, and
-3. that `dl` is **0.0.24 or newer**.
+3. that `dl` is **0.37.0 or newer**.
 
 The third is there because "installed" and "speaks this binary's command line"
 are different questions, and asking only the first moved the failure past the
-point where it could still degrade: the prewarm below fires `dl <workspace> up`,
-which no release before 0.0.24 had, so a machine with everything up to date
-satisfied both of the old conditions and then failed *inside* the launch. `wf`
+point where it could still degrade. 0.37.0 is the release where the words after
+`dl <workspace> --` became the agent's argv. An older `dl` joins them and hands
+the result to a shell, which would split the prompt and run whatever it held;
+and the one quoted string `wf` used to send an older `dl` is, to a newer one, the
+name of a program that does not exist, so the launch exits 127. `wf`
 asks `dl --version` once per run instead. A `dl` that is installed and cannot be
 used says so in the launch notice, because that is the fixable case — an absent
 `dl` stays quiet, since a repo may carry a `devcontainer.json` for its editor
 users on a machine that never wanted containers.
 
 Installing `wf` from the channel brings a conforming `dl` with it: the recipe
-declares `devlaunch >=0.0.24`, so the container half of the binary is not
+declares `devlaunch >=0.37.0`, so the container half of the binary is not
 invisibly absent on a fresh machine. That is what takes `wf` from ~3 MB to
-~370 MB where devlaunch is not already present.
+~150 MB where devlaunch is not already present.
 
-**`WF_PREWARM=1` needs `dl` 0.0.24 or newer** — the same floor, and the release
-that set it. `dl <workspace> up` — start without attaching — and the
-per-workspace launch lock are what the warm-up is made of.
-
-**Two older floors, now subsumed by the one above.** Both are kept as the
+**Three older floors, now subsumed by the one above.** All are kept as the
 record of why a floor exists at all — they are what an older `dl` did, and
-0.0.24 is above both, so nothing `wf` will isolate with can still do either.
+0.37.0 is above all three, so nothing `wf` will isolate with can still do any of
+it.
+
+`WF_PREWARM=1` needs **0.0.24**, the release that set the first floor.
+`dl <workspace> up` — start without attaching — and the per-workspace launch
+lock are what the warm-up is made of, and a `dl` without `up` failed inside a
+background process nobody was watching.
 
 Launching several tickets at once means several `dl` processes preparing the
 same repo's cache at the same moment; **0.0.20** is where those runs serialize
@@ -1105,6 +1247,68 @@ a hand-over measured from a keystroke hours old. The same clearing covers every
 up`, and `wf reap`'s listing and removals — because `wf` run inside a workspace
 starts with the stamps of the launch that built it already in its environment.
 
+### The name on the terminal
+
+A launch is a session you switch away from: five tickets are five terminals, and
+from outside the only thing telling them apart is the window — or multiplexer
+tab — name. So a launch **names it after the node it launched**, `wayfinder#191`,
+the same key the picker's row and the launch notice show. One OSC 2 escape,
+written to stderr as the last thing before the process is replaced.
+
+**And it tells the agent to leave that name alone.** Claude Code rewrites the
+terminal title continuously while it runs, from its own read of what the session
+is doing, and a terminal takes the last writer's word for it — so the escape `wf`
+writes and the agent's are not two signals but one contest, and `wf` loses it
+within a second of handing over. A launch therefore sets
+`CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` for the agent it starts, which is Claude
+Code's own variable and the same one `aid` sets on the `claude` it starts
+(blooop/devlaunch#436).
+
+**Both halves are the host arm's, and neither happens anywhere else.** That is
+one rule rather than two decisions: a name is written only where the same launch
+can keep it. On the host arm `wf` execs the agent itself, so it writes the escape
+and sets the variable on that process, and nothing else is involved — no
+container, no login profile, no setup stage.
+
+**An isolated launch writes nothing and sets nothing, because the terminal is
+`dl`'s from the moment `wf` hands it over.** `dl` names it after the workspace
+spec — `blooop/wayfinder@wayfinder/wayfinder-191` — and repaints that at every
+prompt, and since devlaunch#436 (`dl` 0.14.0) the same title stage exports the
+suppression into the container's login profile, which a `dl <ws> -- <cmd>`
+payload reads because those run under `bash -lc`. An escape from `wf` there would
+be replaced within the second; and a `wf` that quieted the agent would be a
+second mechanism for a job the half that owns the container already does. (`wf`
+could carry it in the payload as `env CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 claude
+…` — spelt with `env` because `exec VAR=1 claude` is bash hunting for a program
+called `VAR=1` — and did until 0.14.0 shipped.)
+
+**Two container cases that leaves alone, both `dl`-side and stated rather than
+implied.** The profile line exists only in a workspace that has been through a
+`dl` ≥ 0.14.0 `up`: an attach to a container that is already running provisions
+nothing, so a workspace last set up by an older `dl` keeps titling as it did
+until it next cycles. And `DEVLAUNCH_NO_TITLE` governs all three of `dl`'s pieces
+together, the export included — so with it set, a container session is claude's
+to name, exactly as before any of this. `wf` does not read that variable and does
+not paper over either case: on that arm `wf` is not the writer, and a name it
+could not keep is a name it should not write.
+
+**`WF_NO_TITLE`** turns the whole thing off — the escape and the quieting
+together, since a name nobody wrote is a name nothing has to protect, and an
+agent silenced with nothing put in its place is the stale-title case above.
+Anything set is off, including a value this list never anticipated and one no
+encoding can read; `0`, `false`, `no` and the empty string are how you turn it
+back on without unsetting it. That
+is the opposite reading to `WF_PREWARM`'s allowlist, and deliberately: the cost
+of being wrong here is one escape sequence nobody wanted, where there it would be
+clones and containers nobody asked for. `dl`'s own `DEVLAUNCH_NO_TITLE` is not
+consulted — it governs `dl`'s escape, and somebody who turned that off has said
+nothing about whether `wf` may name the terminal it is handing over.
+
+**Codex is left to name the terminal however it likes.** Whether `codex` writes
+titles, and what it would read if it does, is not something this repo has a
+source for — and a guessed variable name is worse than the gap, because it looks
+like a fix. devlaunch#436 leaves `codex` and `gemini` open for the same reason.
+
 ### `wf reap` — clearing away finished tickets
 
 A workspace per ticket means workspaces accumulate as fast as tickets are
@@ -1161,12 +1365,23 @@ decides. Needs `dl` **0.0.21 or newer** for the JSON listing.
 Kept, always: workspaces `dl` did not create (they are not `wf`'s, whatever
 their branch looks like), branches that are not `wayfinder/<repo>-<n>` for that
 repo, tickets with an open or draft PR (in review is where review fixes happen),
-tickets someone has claimed that no PR has come of, and anything **running** — a
-ticket closing is no evidence that the session in the container ended.
+tickets someone has claimed that no PR has come of, tickets with more linked PRs
+than `wf` read, and anything **running** — a ticket closing is no evidence that
+the session in the container ended.
 
 The claim is the *last* thing read, not the first: it settles a ticket nothing
 has come of yet, and it does not outrank the PRs. A claimed ticket whose PR
 merged is finished work, and reap collects it like any other.
+
+**A ticket with more linked PRs than `wf` read is kept saying so.** The linked-PR
+rollup is asked for one bounded page and GitHub answers it oldest-first, so on a
+ticket with more references than the page holds the one that falls off is the
+newest — which on a `wf` ticket is the PR still open. Read from that page alone
+such a ticket is a row of merges and nothing in flight, which is exactly the
+reading that reaps. So `wf` asks whether the page was all of it, and a page that
+was not is not evidence at all: the row says there is more of this than it read
+and the workspace stays. It does not fetch the rest — a sixth PR on one ticket is
+rare, and a kept row costs a glance where a second round trip costs every run.
 
 **A `dl` that says nothing is not a `dl` saying nothing is at risk.** From
 devlaunch **0.0.24** the listing answers `unsaved` for every clone `dl` made,
@@ -1265,6 +1480,32 @@ gets both. That is a deliberate trade for zero-friction auth, taken with eyes
 open ([#73](https://github.com/blooop/wayfinder/issues/73)); the repos this
 exists to serve want `network=host`, X11 and device passthrough anyway, which
 gives away as much again. Don't point `wf` at a repo you have not read.
+
+**The tracker's text is an input to the agent, and only its mechanics are
+defended.** A launch embeds what the picker read straight into the prompt it
+execs: the map's title and the ticket's title, verbatim, in the
+[`ctx:` block](#launching) it hands the skill. The skill's own first move is
+then to read the ticket — body, comment trail and
+all — so the surface is wider than the block: everything anyone can write on a
+tracker you point `wf` at reaches an agent running with permissions bypassed,
+and under `wf-auto` there is nobody reading along. Titles are the part `wf`
+itself hands over, and a title is writable by anyone who can open an issue.
+
+**The escaping is airtight and the meaning is not.** The block is one argv
+entry built by a JSON serializer and handed to `dl` as one, so no title can end
+the argument early, add a flag, or reach a shell — the contract tests send a
+prompt full of quotes, substitutions and newlines through a real `dl` and a real
+shell and get the same argv out. What nothing here can check is what the text *says*. A title that reads
+like an instruction is still just a title, and an agent that reads it is being
+talked to by whoever wrote it.
+
+So the posture is [#73](https://github.com/blooop/wayfinder/issues/73)'s, one
+layer out: **don't point `wf` at a tracker you have not read.** That trade was
+about hostile code in a repo you launch into; this is hostile prose on a ticket
+you launch from, and the same answer covers both, because a run holding your
+`~/.claude` and your `GH_TOKEN` is one you had to decide to start. Reading the
+rows is the whole check, and the picker is where it is cheapest: every title
+that will reach the prompt is on the screen you pick from.
 
 ### Working while you are away
 

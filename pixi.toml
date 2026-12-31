@@ -37,7 +37,7 @@
 # | environment | `dl`     | what it is for                                        |
 # |-------------|----------|-------------------------------------------------------|
 # | `default`   | none     | the suite *and* the contract, no `dl` anywhere on PATH |
-# | `floor`     | 0.0.24   | exactly `launch::DEVLAUNCH_FLOOR` — the required one   |
+# | `floor`     | 0.37.0   | exactly `launch::DEVLAUNCH_FLOOR` — the required one   |
 # | `latest`    | newest   | the release a user gets today                          |
 # | `stale`     | 0.0.23   | below the floor: the degradation, not the happy path   |
 #
@@ -99,12 +99,12 @@ WF_CONTRACT_ROLE = "none"
 # avoid.
 #
 # One `--test-threads=1`: the tests here each spawn `dl`, and a real devlaunch
-# start is ~90 ms of Python. Serial keeps the failure output in an order a human
+# start is a process of its own. Serial keeps the failure output in an order a human
 # can read.
 contract = "cargo test --locked --test live_devlaunch -- --ignored --test-threads=1"
 
 [feature.floor.dependencies]
-devlaunch = "==0.0.24"
+devlaunch = "==0.37.0"
 [feature.floor.activation.env]
 # `role` decides which assertions apply and carries no facts of its own; the
 # other three are facts about the release, stated here so the test never has to
@@ -113,7 +113,7 @@ devlaunch = "==0.0.24"
 WF_CONTRACT_ROLE = "floor"
 # Asserted equal to `launch::DEVLAUNCH_FLOOR`, unconditionally: whichever of the
 # two moves, the other has to move with it.
-WF_CONTRACT_DL = "0.0.24"
+WF_CONTRACT_DL = "0.37.0"
 WF_CONTRACT_EXPECT = "usable"
 WF_CONTRACT_UNSAVED = "object"
 

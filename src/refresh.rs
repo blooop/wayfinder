@@ -39,13 +39,14 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::fetch;
-use crate::model::{Map, MapId, MapSet};
+use crate::model::{Cluster, MapId, MapSet};
 use crate::projects::ProjectsCache;
 use crate::reclaim::Reading;
 
-/// How long the map search waits before trying again. The only recurring timer
-/// left: nothing polls, but a search that never answers would leave `wf`
-/// permanently empty.
+/// The map search's first wait, and the unit every later one doubles from —
+/// `retry_delay` carries the schedule and the ceiling it stops at. The only
+/// recurring timer left: nothing polls, but a search that never answers would
+/// leave `wf` permanently empty.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(4);
 
 /// One map's load. Two states, because with the conditional probe gone
@@ -53,7 +54,7 @@ pub const RETRY_INTERVAL: Duration = Duration::from_secs(4);
 #[derive(Debug)]
 pub enum MapFetch {
     /// The map came back.
-    Loaded(Map),
+    Loaded(Cluster),
     /// The fetch failed (network, auth, parse); nothing to show for this map.
     Failed,
 }
@@ -72,6 +73,24 @@ pub enum LoadEvent {
     SearchFailed,
     /// One map's load reported.
     Fetched { id: MapId, outcome: MapFetch },
+    /// The inbox read returned: one cluster per repo holding whatever there is
+    /// no map for and nobody else on, keyed by repo slug. Empty is a real
+    /// answer — a tracker with nothing loose in it.
+    ///
+    /// Sent once. Unlike the map search this does not retry: the maps are the
+    /// screen and an empty one is a broken `wf`, whereas a missed inbox costs
+    /// one heading. But it is *not* silent — see [`LoadEvent::InboxFailed`].
+    Inbox(Vec<(String, Cluster)>),
+    /// The inbox read failed. Reported rather than swallowed, because the
+    /// three ways to have no inbox are indistinguishable on screen and only
+    /// one of them is a problem: nothing is assigned to you, everything
+    /// assigned is already claimed by a map, or the query never answered. An
+    /// empty inbox draws no heading at all, so without this the failure looks
+    /// exactly like a tidy tracker and there is nothing to act on.
+    ///
+    /// State, not a notice, for [`crate::app::App::failed`]'s reason: it has
+    /// to survive the next keypress, because it stays true for the whole run.
+    InboxFailed,
     /// The background reading landed (#137) — what a `wf reap` would claim,
     /// and what is running or has stopped.
     ///
@@ -300,11 +319,11 @@ fn spawn_load(id: MapId, tx: mpsc::UnboundedSender<LoadEvent>) -> JoinHandle<()>
 /// Find every open `wayfinder:map` across the cached repos, off the path to
 /// the first frame (#27).
 ///
-/// It **retries** on [`RETRY_INTERVAL`] rather than giving up, and that is now
-/// the only recovery a session has. A single failed search would otherwise
-/// leave `wf` empty for the whole run with no way back: the only other thing
-/// that fetches is the cached seed, a cold start has none, and no key asks
-/// again.
+/// It **retries** rather than giving up — on `retry_delay`'s doubling
+/// schedule, [`RETRY_INTERVAL`] first — and that is now the only recovery a
+/// session has. A single failed search would otherwise leave `wf` empty for
+/// the whole run with no way back: the only other thing that fetches is the
+/// cached seed, a cold start has none, and no key asks again.
 ///
 /// It runs **unconditionally**, warm cache or cold (#28). The cache is a head
 /// start, never a skip: this is the one thing that can add a map opened since
@@ -321,21 +340,60 @@ pub fn spawn_discovery(
     tx: mpsc::UnboundedSender<LoadEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut failures = 0u32;
         loop {
             match fetch::find_maps(&repos).await {
                 Ok(found) => {
-                    let mut cache = ProjectsCache::load_or_default(&cache_path);
-                    cache.record_search(&repos, &found);
-                    let _ = cache.save(&cache_path);
+                    // Through the cache's one write seam, which re-reads before
+                    // it writes: the picker is writing this same file while
+                    // this search runs, so a copy loaded here is already a
+                    // guess about what else has happened. Best-effort, as the
+                    // doc above says — a failed write costs a head start.
+                    let _ = ProjectsCache::update(&cache_path, |cache| {
+                        cache.record_search(&repos, &found);
+                        true
+                    });
                     let _ = tx.send(LoadEvent::Discovered(found));
                     return; // the set of open maps is fixed for this run
                 }
                 Err(_) if tx.send(LoadEvent::SearchFailed).is_err() => return, // UI is gone
-                Err(_) => {}
+                Err(_) => failures += 1,
             }
-            tokio::time::sleep(RETRY_INTERVAL).await;
+            tokio::time::sleep(retry_delay(failures)).await;
         }
     })
+}
+
+/// Read the inbox once, off the path to the first frame: every open issue
+/// across the cached repos that is the viewer's or nobody's.
+///
+/// One shot and no retry, for the reason [`LoadEvent::Inbox`] gives — but a
+/// failure is reported ([`LoadEvent::InboxFailed`]) rather than swallowed.
+/// Its handle is returned like discovery's so the launch path can stop it and
+/// wait — it holds a `gh` child of its own, and the same reasoning as
+/// [`Loaders::shutdown`] applies.
+pub fn spawn_inbox(repos: Vec<String>, tx: mpsc::UnboundedSender<LoadEvent>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let event = match fetch::fetch_inbox(&repos).await {
+            Ok(found) => LoadEvent::Inbox(found),
+            Err(_) => LoadEvent::InboxFailed,
+        };
+        let _ = tx.send(event);
+    })
+}
+
+/// How long the map search waits after its `failures`-th consecutive miss.
+///
+/// Doubles from [`RETRY_INTERVAL`] and stops growing at sixteen times it,
+/// because the two kinds of miss want opposite treatments and this cannot tell
+/// them apart: a network blip deserves the quick retry the early steps give,
+/// while a structural failure — no `gh` on PATH, an unauthenticated one — used
+/// to cost a respawned `gh` process every four seconds for the whole session.
+/// The ceiling keeps the recovery property — a `gh auth login` run mid-session
+/// is still found, one capped wait later rather than never — at a session-long
+/// cost of roughly one process a minute instead of fifteen.
+fn retry_delay(failures: u32) -> Duration {
+    RETRY_INTERVAL * 2u32.saturating_pow(failures.saturating_sub(1)).min(16)
 }
 
 /// Take the background reading of what a `wf reap` would claim, off the path to
@@ -429,6 +487,9 @@ impl Survey {
 /// Generic over the key so the caller decides what identity *is* — since #50
 /// that is `(MapId, ticket number)`: the same ticket listed on two maps of one
 /// repo is two rows, and the map half is what keeps the cursor on the right one.
+/// Since #188 the caller's key also says *which drawing*: the leverage lens
+/// draws one ticket under every root that unblocks it, and matching the bare
+/// ticket teleported a cursor from the second drawing to the first.
 pub fn preserve_cursor<K: PartialEq>(
     old_selected: Option<&K>,
     old_index: usize,
@@ -445,6 +506,27 @@ pub fn preserve_cursor<K: PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ClusterId;
+
+    #[test]
+    fn discovery_retries_back_off_by_doubling() {
+        // The first retry is the old cadence — a blip costs nothing extra —
+        // and each miss after that doubles the wait.
+        assert_eq!(retry_delay(1), Duration::from_secs(4));
+        assert_eq!(retry_delay(2), Duration::from_secs(8));
+        assert_eq!(retry_delay(3), Duration::from_secs(16));
+        assert_eq!(retry_delay(4), Duration::from_secs(32));
+    }
+
+    #[test]
+    fn the_backoff_stops_growing_at_its_ceiling() {
+        // A structurally broken `gh` settles at one respawn a minute for the
+        // rest of the session — never more, and never so rare that a mid-run
+        // `gh auth login` goes unnoticed.
+        assert_eq!(retry_delay(5), Duration::from_secs(64));
+        assert_eq!(retry_delay(6), Duration::from_secs(64));
+        assert_eq!(retry_delay(u32::MAX), Duration::from_secs(64));
+    }
 
     /// A reading that never answers — the reading `wf` must be able to draw
     /// over. A `pending` future rather than a long sleep, so "the picker did
@@ -614,7 +696,7 @@ mod tests {
         // was in rather than jumping to the other map's copy of the ticket.
         // Against the real `RowKey`, since that is the K this is generic for.
         let on = |map: u64| crate::app::RowKey {
-            map: MapId::new("blooop/wayfinder", map),
+            cluster: ClusterId::Map(MapId::new("blooop/wayfinder", map)),
             ticket: 6,
         };
         let order = [on(1), on(47)];
