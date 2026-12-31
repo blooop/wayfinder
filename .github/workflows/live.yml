@@ -12,15 +12,15 @@ name: live
 #
 # ## Not on pull requests, on purpose
 #
-# This is a non-blocking leg and the trigger list is what makes it one. Three
-# of these tests assert the tracker's present contents — that this repo has
-# more than one open map, that the first one has at least seven tickets — and
-# `live_streaming_startup` asserts wall-clock budgets besides, which are the
-# first thing to flake on a shared runner under a noisy neighbour. All of them
-# are right to assert what they assert (asserting reality is the point of a
-# live test), and none of them is a reason to block an unrelated merge. Running
-# after the merge instead means a red run here says "the world moved" at a
-# moment when that is information rather than an obstacle.
+# This is a non-blocking leg and the trigger list is what makes it one. The
+# fetch and search tests compare what `wf` returns with what GitHub's REST API
+# says about the same maps, so they hold whatever the tracker contains and a
+# red one is about `wf`, or about an API that changed under it. A run that found
+# nothing to compare says so in a warning. But every one of these tests needs
+# GitHub to answer, `live_launch_exec` needs a ticket to launch, and
+# `live_streaming_startup` asserts wall-clock budgets, which are the first thing
+# to flake on a shared runner under a noisy neighbour. None of that is a reason
+# to block an unrelated merge.
 on:
   push:
     branches: [main]
