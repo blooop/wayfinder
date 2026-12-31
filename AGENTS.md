@@ -184,8 +184,9 @@ shims. Three consequences worth knowing before you touch any of this:
   itself.
 - **Each group has exactly one workflow.** `.github/workflows/live.yml` runs the
   gh-live four on push to `main` and on `workflow_dispatch`, not on pull
-  requests, because two of them assert the tracker's present contents and a
-  third asserts wall-clock budgets — a red run means the world moved.
+  requests, because they need GitHub to answer and one of them asserts
+  wall-clock budgets. They compare `wf` with GitHub's own answer, so a red run
+  is about `wf` or the API, not about what the tracker holds.
   `.github/workflows/devlaunch-contract.yml` runs `live_devlaunch` in four
   pixi environments — three pinned devlaunch versions plus `default`, which
   pins none — and does block a pull request, because nothing in it depends on

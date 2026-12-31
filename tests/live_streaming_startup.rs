@@ -65,9 +65,11 @@ async fn discovery_then_every_map_arrives_through_one_channel() {
             }
         }
     };
-    assert!(
-        found.len() > 1,
-        "every open map is discovered, not one per repo (#50); found {found:?}"
+    let github = common::open_maps().await;
+    assert_eq!(
+        found,
+        github.keys().cloned().collect(),
+        "every open map is discovered, not one per repo (#50)"
     );
 
     // Reconciling the loaders *is* the initial load: no separate fetch happens
@@ -85,9 +87,10 @@ async fn discovery_then_every_map_arrives_through_one_channel() {
                 outcome: MapFetch::Loaded(map),
             } => {
                 assert!(found.contains(&id), "unexpected map {id:?}");
-                assert!(
-                    !map.tickets.is_empty(),
-                    "every open map on this repo has tickets"
+                assert_eq!(
+                    map.tickets.len(),
+                    github[&id].min(common::TICKET_PAGE),
+                    "{id:?} arrives with every ticket GitHub counts on it"
                 );
                 arrived.insert(id);
             }
@@ -115,7 +118,9 @@ async fn a_cached_seed_fetches_the_map_without_waiting_for_the_search() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     // Looked up *before* the clock starts, because that is what a seed is: an
     // id already in hand when the run begins.
-    let live = common::a_live_map().await;
+    let Some((live, tickets)) = common::a_live_map().await else {
+        return;
+    };
     let seed: MapSet = [live.clone()].into_iter().collect();
 
     let started = Instant::now();
@@ -128,7 +133,7 @@ async fn a_cached_seed_fetches_the_map_without_waiting_for_the_search() {
             outcome: MapFetch::Loaded(map),
         } => {
             assert_eq!(id, live);
-            assert!(!map.tickets.is_empty());
+            assert_eq!(map.tickets.len(), tickets.min(common::TICKET_PAGE));
         }
         other => panic!("the seeded loader must fetch the map, got {other:?}"),
     }
@@ -159,7 +164,10 @@ async fn a_stale_seed_reports_failure_and_is_replaced_by_the_search() {
         other => panic!("a non-map must not fetch as a map, got {other:?}"),
     }
 
-    let truth: MapSet = [common::a_live_map().await].into_iter().collect();
+    let Some((live, tickets)) = common::a_live_map().await else {
+        return;
+    };
+    let truth: MapSet = [live].into_iter().collect();
     loaders.reconcile(&truth, &tx);
     assert_eq!(
         loaders.targets(),
@@ -172,7 +180,7 @@ async fn a_stale_seed_reports_failure_and_is_replaced_by_the_search() {
                 outcome: MapFetch::Loaded(map),
                 ..
             } => {
-                assert!(!map.tickets.is_empty());
+                assert_eq!(map.tickets.len(), tickets.min(common::TICKET_PAGE));
                 break;
             }
             // The aborted load may have queued one last failure first: go round
@@ -192,7 +200,10 @@ async fn shutdown_leaves_nothing_in_flight() {
     // task's `Child` is dropped, which only happens if someone waits for the
     // cancellation to actually run.
     let (tx, _rx) = mpsc::unbounded_channel();
-    let seed: MapSet = [common::a_live_map().await].into_iter().collect();
+    let Some((live, _)) = common::a_live_map().await else {
+        return;
+    };
+    let seed: MapSet = [live].into_iter().collect();
 
     let mut loaders = Loaders::new();
     loaders.reconcile(&seed, &tx);
