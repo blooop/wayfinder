@@ -202,10 +202,10 @@ any given machine:
   `live_streaming_startup` and `live_launch_exec` want network, an
   authenticated `gh`, a checkout whose `origin` is this repo, and — for the
   launch harness — a real pty. `.github/workflows/live.yml` runs them on every
-  push to `main` and on demand, deliberately not on pull requests: three of
-  them assert this tracker's present contents and the startup one asserts
-  wall-clock budgets besides, so a red run there means the world moved, which
-  is not a reason to block an unrelated merge. Locally:
+  push to `main` and on demand, deliberately not on pull requests: they
+  need GitHub to answer, and the startup one asserts wall-clock budgets, which
+  is not a reason to block an unrelated merge. They compare `wf` with GitHub's
+  own answer about the same maps, whatever the tracker holds. Locally:
 
   ```
   cargo test --test live_fetch --test live_discovery -- --ignored
