@@ -47,7 +47,11 @@ async fn fetches_every_live_map_as_github_describes_it() {
             // A map longer than one page is cut, and must say so. Which hundred
             // GitHub served is its own business, so there both sides are held
             // to the tickets that did arrive.
-            assert_eq!(map.truncated, github.len() > common::TICKET_PAGE);
+            assert_eq!(
+                map.truncated,
+                github.len() > common::TICKET_PAGE,
+                "a read of {id:?} is partial exactly when it outgrows one page"
+            );
             let wf = common::facts_of(&map);
             let github = if map.truncated {
                 assert_eq!(wf.len(), common::TICKET_PAGE);
