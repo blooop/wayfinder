@@ -81,9 +81,9 @@ jobs:
         if: github.event_name == 'schedule'
         run: pixi update devlaunch
 
-      # Before anything is run, because the script below is what decides
+      # Before anything is run, because the PATH scrubber is what decides
       # whether the next step tested anything at all.
-      - name: Lint the PATH scrubber
+      - name: Lint the shell scripts
         run: pixi run lint
 
       # First of the test steps, because it is the only one that can fail for a

@@ -27,24 +27,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  # One fixed group — not keyed on the ref or the event — because the
-  # reconciliation below is a search-then-act on a single tracker issue, and
-  # two completions racing through it is exactly how "one open issue per
-  # workflow" becomes two. `cancel-in-progress: false` keeps the reconciliation
-  # that is already running.
-  #
-  # What this does *not* buy, stated exactly, because the obvious reading is
-  # wrong: reconciliations do not all queue up behind each other. GitHub holds
-  # at most one pending run per group, so a third completion arriving while one
-  # runs and one waits cancels the *waiting* one. That is survivable here, and
-  # only here: the run being cancelled is never the newest, and reconciliation
-  # converges on the current state rather than appending to a log — so the
-  # newest completion always gets its say, and what a burst loses is at most an
-  # interim "Still red" comment.
-  group: red-run-alert
-  cancel-in-progress: false
-
 jobs:
   reconcile:
     name: file, update or close the tracking issue
@@ -56,6 +38,13 @@ jobs:
     # blocks a pull request, so a red one is already holding the merge it
     # belongs to, and the scheduled re-solve is the single leg whose red means
     # devlaunch moved — the one nobody is otherwise summoned to.
+    #
+    # That excludes a contract run dispatched by hand, on `main` too, and for
+    # the close as much as for the filing: only the scheduled run re-solves
+    # devlaunch, so a dispatched green tested the committed lock and says
+    # nothing about the release that turned the schedule red. A fix that lands
+    # midweek leaves the issue open until the next scheduled run, or until
+    # somebody closes it by hand.
     #
     # The head-repository clause comes first because it is the only one a fork
     # cannot choose. A fork's default branch is `main`, so a fork pull request
@@ -72,6 +61,24 @@ jobs:
             && github.event.workflow_run.head_branch == 'main')
         || (github.event.workflow_run.name == 'devlaunch contract'
             && github.event.workflow_run.event == 'schedule'))
+    # The reconciliation is a search-then-act on one tracking issue, so two of
+    # them at once is how "one open issue per workflow" becomes two.
+    #
+    # On the job and not on the workflow: at the workflow level every completion
+    # takes a place in the group, including the contract workflow's pull-request
+    # runs, whose only effect here is a skipped job.
+    #
+    # One group per watched workflow, because the two write to different issues.
+    #
+    # `queue: max`, because the default keeps a single waiting job and cancels
+    # it when another arrives. A cancelled red is a red nobody hears about, and
+    # the weekly leg does not get another chance for seven days. GitHub's
+    # documentation does not say whether a job skipped by `if:` ever enters its
+    # group; with every waiting job kept, the answer does not matter.
+    concurrency:
+      group: red-run-alert-${{ github.event.workflow_run.name }}
+      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     # Job-scoped and exhaustive: a job-level `permissions` replaces the
     # workflow-level one entirely, so the read the checkout needs is restated

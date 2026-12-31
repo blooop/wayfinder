@@ -63,7 +63,12 @@ platforms = ["linux-64"]
 shellcheck = ">=0.10,<0.11"
 
 [tasks]
-lint = "shellcheck --shell=sh --severity=style scripts/without-dl.sh"
+# Two calls because the scripts are two dialects: the scrubber is POSIX sh, the
+# red-run alert is bash.
+lint = """
+shellcheck --shell=sh --severity=style scripts/without-dl.sh &&
+shellcheck --shell=bash --severity=style .github/scripts/red_run_alert.sh
+"""
 # The ordinary offline suite, run with every directory holding a `dl` stripped
 # out of PATH. Not a contract check — a *hermeticity* check. A test that reaches
 # the ambient `dl` passes on a developer's machine and means nothing, and the

@@ -63,6 +63,24 @@ fn top_level_block(workflow: &str, key: &str) -> String {
     block
 }
 
+/// One key of the reconciling job — `if:`, `concurrency:` — with every line
+/// nested under it, joined on single spaces so that how the YAML is wrapped is
+/// not part of what a test compares.
+fn job_key(key: &str) -> String {
+    let jobs = top_level_block(&workflow(ALERT), "jobs");
+    let mut lines = jobs
+        .lines()
+        .skip_while(|line| !line.starts_with(&format!("    {key}:")));
+    let first = lines
+        .next()
+        .unwrap_or_else(|| panic!("the reconciling job declares `{key}:`"));
+    std::iter::once(first)
+        .chain(lines.take_while(|line| line.starts_with("     ") || line.is_empty()))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The `name:` a workflow declares — the string `workflow_run` subscribes by.
 fn declared_name(rel: &str) -> String {
     workflow(rel)
@@ -135,49 +153,131 @@ fn only_the_reconciling_job_may_write_issues() {
     );
 }
 
-/// The subscription above is wider than the promise: `live.yml` can be
-/// dispatched at any branch, and `devlaunch-contract.yml` completes on every
-/// pull request. The ticket's claim is about the runs nothing else stands
-/// behind — live runs on `main` (the merge-then-run leg plus a dispatch aimed
-/// there), and the contract workflow's scheduled re-solve, the one leg that
-/// can discover a new devlaunch release. A red PR run of the contract already
-/// blocks its PR; filing an issue for it would page the repo about something
-/// the merge gate is holding anyway.
+/// The guard, whole. Its three comparisons are each necessary and none is
+/// sufficient, so what matters is how they are assembled — and asserting them
+/// one substring at a time cannot see that. Turning the first `&&` into `||`
+/// lets a fork's run through to the job that holds `issues: write`; turning the
+/// `||` into `&&` asks for a run with two names, so the alert never fires
+/// again. Both leave every substring in place.
+///
+/// What the expression *means* is
+/// `the_alert_reacts_only_to_the_runs_nothing_else_stands_behind` below.
 #[test]
-fn the_alert_reacts_only_to_the_runs_nothing_else_stands_behind() {
-    let jobs = top_level_block(&workflow(ALERT), "jobs");
-    assert!(
-        jobs.contains("github.event.workflow_run.head_branch == 'main'"),
-        "live runs count only on main — a dispatch aimed at a topic branch is \
-         somebody's experiment, not the world moving:\n{jobs}"
-    );
-    assert!(
-        jobs.contains("github.event.workflow_run.event == 'schedule'"),
-        "contract runs count only from the weekly re-solve — every other leg \
-         blocks a pull request and needs no summons:\n{jobs}"
+fn the_guard_is_exactly_this_expression() {
+    assert_eq!(
+        job_key("if"),
+        "if: >- github.event.workflow_run.head_repository.full_name == github.repository \
+         && ((github.event.workflow_run.name == 'live' \
+         && github.event.workflow_run.head_branch == 'main') \
+         || (github.event.workflow_run.name == 'devlaunch contract' \
+         && github.event.workflow_run.event == 'schedule'))"
     );
 }
 
-/// Every guard above reads a field of the *watched* run, and a fork pull
-/// request gets to choose most of them. A fork's default branch is `main`, so
-/// a fork that adds a `pull_request:` leg to `live.yml` produces a run named
-/// `live` whose `head_branch` is `main` and whose conclusion the fork's own
-/// code decides — and this repo is public with first-time-contributor approval
-/// only, so a prior contributor needs nobody's click. The consequence is worse
-/// than a spurious summons: a forged `success` reaches the reconciling job,
-/// which holds `issues: write` on the *base* repo, and **closes** a genuinely
-/// red summons. The one field a fork cannot forge is which repository the run
-/// belongs to, so that is what the job is required to check — and requiring it
-/// of both legs rather than only the live one, because a guard that has to be
-/// re-derived per leg is a guard the next leg forgets.
-#[test]
-fn a_run_from_a_fork_can_neither_file_nor_withdraw_a_summons() {
-    let jobs = top_level_block(&workflow(ALERT), "jobs");
+/// Whether the job's own `if:` admits a run. The expression uses only `==`,
+/// `&&`, `||`, parentheses and single-quoted strings, which bash's `[[ ]]`
+/// reads the same way GitHub does, so once the fields are variables the
+/// shipped text can be evaluated instead of paraphrased.
+fn admits(head_repo: &str, name: &str, branch: &str, event: &str) -> bool {
+    let mut guard = job_key("if")
+        .strip_prefix("if: >- ")
+        .expect("the guard is a folded scalar")
+        .to_string();
+    for (field, variable) in [
+        (
+            "github.event.workflow_run.head_repository.full_name",
+            "$HEAD_REPO",
+        ),
+        ("github.event.workflow_run.head_branch", "$BRANCH"),
+        ("github.event.workflow_run.event", "$EVENT"),
+        ("github.event.workflow_run.name", "$NAME"),
+        ("github.repository", "\"$REPO\""),
+    ] {
+        guard = guard.replace(field, variable);
+    }
     assert!(
-        jobs.contains("github.event.workflow_run.head_repository.full_name == github.repository"),
-        "only runs belonging to this repository are reconciled — every other \
-         field of a watched run is a fork's to choose, and a forged green \
-         would withdraw a real summons:\n{jobs}"
+        !guard.contains("github."),
+        "every field the guard reads is given a value here: {guard}"
+    );
+    let status = std::process::Command::new("bash")
+        .args(["-c", &format!("[[ {guard} ]]")])
+        .env("REPO", "blooop/wayfinder")
+        .env("HEAD_REPO", head_repo)
+        .env("NAME", name)
+        .env("BRANCH", branch)
+        .env("EVENT", event)
+        .status()
+        .expect("bash evaluates the guard");
+    match status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        other => panic!("the guard is not an expression bash can read ({other:?}): {guard}"),
+    }
+}
+
+/// The subscription is wider than the promise, so the guard narrows it to the
+/// runs nothing else stands behind: live runs on `main`, and the contract
+/// workflow's weekly re-solve. A red pull-request run already blocks its pull
+/// request.
+///
+/// A contract run dispatched by hand does not count in either direction, even
+/// on `main`. Only the scheduled run re-solves devlaunch; a dispatched one
+/// tests the committed lock. Its green therefore says nothing about the
+/// release that turned the schedule red, and closing on it would withdraw a
+/// summons that is still true.
+///
+/// A fork chooses every field but one. Its default branch is `main`, so a
+/// `pull_request:` leg added to its copy of `live.yml` yields a run named
+/// `live`, on `main`, with a conclusion its own code decides — and a forged
+/// `success` would close a real summons. Which repository the run belongs to
+/// is the field it cannot forge.
+#[test]
+fn the_alert_reacts_only_to_the_runs_nothing_else_stands_behind() {
+    const OURS: &str = "blooop/wayfinder";
+    const FORK: &str = "someone/wayfinder";
+    const CONTRACT: &str = "devlaunch contract";
+    for (repo, name, branch, event, counts) in [
+        (OURS, "live", "main", "push", true),
+        (OURS, "live", "main", "workflow_dispatch", true),
+        (OURS, "live", "topic", "workflow_dispatch", false),
+        (OURS, CONTRACT, "main", "schedule", true),
+        (OURS, CONTRACT, "main", "workflow_dispatch", false),
+        (OURS, CONTRACT, "main", "push", false),
+        (OURS, CONTRACT, "topic", "pull_request", false),
+        (FORK, "live", "main", "pull_request", false),
+        (FORK, CONTRACT, "main", "pull_request", false),
+        (FORK, CONTRACT, "main", "schedule", false),
+        // A deleted fork leaves the field null, which compares as empty.
+        ("", "live", "main", "pull_request", false),
+    ] {
+        assert_eq!(
+            admits(repo, name, branch, event),
+            counts,
+            "`{name}` on `{branch}` of `{repo}`, triggered by `{event}`"
+        );
+    }
+}
+
+/// `workflow_run` runs with a write token whatever triggered the watched run,
+/// so nothing that run controls may be executed. Two ways in: checking out its
+/// commit rather than the default branch's, and an expression pasted into a
+/// `run:` line, where a branch name is shell source. The checkout therefore
+/// takes no arguments, and the only thing run is the script, by path.
+#[test]
+fn nothing_from_the_watched_run_is_checked_out_or_pasted_into_a_shell() {
+    let steps = job_key("steps");
+    assert!(
+        steps.starts_with("steps: - uses: actions/checkout@v7 - name: "),
+        "the checkout is the default one, with no `ref:` or `repository:`: {steps}"
+    );
+    assert_eq!(
+        steps.matches("uses: ").count(),
+        1,
+        "no other action runs beside the write token: {steps}"
+    );
+    assert!(
+        steps.ends_with(&format!(" run: {SCRIPT}")) && steps.matches("run: ").count() == 1,
+        "the job runs the script by path and nothing else: {steps}"
     );
 }
 
@@ -266,6 +366,13 @@ fn a_red_run_with_no_open_issue_files_one() {
         creates[0].contains("https://github.invalid/actions/runs/1"),
         "the issue points at the run it summons somebody to: {}",
         creates[0]
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.contains("A contract run started by hand does not close it")),
+        "the issue says which green closes it, or a by-hand green looks like a \
+         broken alert: {calls:?}"
     );
     assert!(
         !calls.iter().any(|call| call.starts_with("issue comment")),
@@ -413,9 +520,12 @@ fn each_watched_workflow_has_a_summons_of_its_own() {
         .find(|call| call.starts_with("issue list"))
         .expect("the reconciliation starts from what the tracker holds");
     assert!(
-        lookup.contains(r#"select(.title == "Red run: devlaunch contract")"#),
-        "the lookup is an exact-title match for this workflow's own summons: \
-         {lookup}"
+        lookup.contains(
+            r#"select(.author.login == "app/github-actions" and .title == "Red run: devlaunch contract")"#
+        ),
+        "the lookup is an exact-title match for this workflow's own summons, \
+         and only for one the alert filed — on a public tracker anybody can \
+         open an issue with that title: {lookup}"
     );
     let create = calls
         .iter()
@@ -428,24 +538,27 @@ fn each_watched_workflow_has_a_summons_of_its_own() {
 }
 
 /// The reconciliation is a search-then-act on one issue, so two of them
-/// running at once is how "one open issue per workflow" becomes two — the
-/// exact outcome the ticket names as the thing to avoid. A single fixed
-/// concurrency group is what forecloses it, and nothing else in this file
-/// notices if it goes: deleting the block leaves every behavioural test above
-/// green, because they drive the script one call at a time and the race lives
-/// above the script entirely.
+/// running at once is how "one open issue per workflow" becomes two. The
+/// behavioural tests drive the script one call at a time and cannot see that
+/// race, so the block that forecloses it is asserted here, whole.
+///
+/// Each part is load-bearing. On the *job*, because at the workflow level every
+/// completion takes a place, including the contract's pull-request runs that
+/// the guard then skips. Keyed on the watched workflow, because the two legs
+/// write to different issues and have no reason to wait for each other.
+/// `queue: max`, because the default holds one waiting job and cancels it when
+/// another arrives, and the cancelled one may be the red.
 #[test]
-fn two_completions_cannot_reconcile_at_once() {
-    let group = top_level_block(&workflow(ALERT), "concurrency");
+fn two_completions_cannot_reconcile_at_once_and_none_is_dropped() {
+    let alert = workflow(ALERT);
     assert!(
-        group.contains("group: red-run-alert") && !group.contains("${{"),
-        "one fixed group, not keyed on the ref or the event — a group per run \
-         serialises nothing:\n{group}"
+        !alert.lines().any(|line| line.starts_with("concurrency:")),
+        "a workflow-level group is entered by runs the guard skips"
     );
-    assert!(
-        group.contains("cancel-in-progress: false"),
-        "the reconciliation already running is the one holding the tracker \
-         mid-decision; cancelling it is what leaves a duplicate:\n{group}"
+    assert_eq!(
+        job_key("concurrency"),
+        "concurrency: group: red-run-alert-${{ github.event.workflow_run.name }} \
+         queue: max cancel-in-progress: false"
     );
 }
 
@@ -467,6 +580,12 @@ fn the_lookup_asks_only_for_a_summons_that_is_still_open() {
     assert!(
         lookup.contains("--state open"),
         "only an open issue can be the standing summons: {lookup}"
+    );
+    // gh lists newest first and stops at 30 unless told otherwise, so a small
+    // bound loses an old summons behind newer issues and files a duplicate.
+    assert!(
+        lookup.contains("--limit 1000 "),
+        "the lookup reaches past any plausible number of open issues: {lookup}"
     );
 }
 

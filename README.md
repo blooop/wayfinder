@@ -159,6 +159,7 @@ cargo test --locked --lib --bins --examples
 cargo test --locked --test skill_docs
 cargo test --locked --test devcontainer_prebuild
 cargo test --locked --test toolchain_pin
+cargo test --locked --test red_run_alert
 cargo test --locked --test offline_green
 cargo test --locked --test live_fetch -- common::
 cargo test --locked --all-targets --no-run
@@ -219,9 +220,10 @@ any given machine:
   locally that is `pixi run -e floor contract` and its siblings, which pass
   `--ignored` themselves.
 
-Four things under `tests/` are not gated and run in the default suite like any
-unit test, because all four are offline checks on files-as-behavior:
+Six things under `tests/` are not gated and run in the default suite like any
+unit test, because all six are offline checks on files-as-behavior:
 `tests/skill_docs.rs`, `tests/devcontainer_prebuild.rs`,
+`tests/toolchain_pin.rs`, `tests/red_run_alert.rs`,
 `tests/offline_green.rs` — which reads `tests/live_*.rs` and fails if a test in
 them is missing its `#[ignore]`, so the green above is checked rather than
 promised — and `tests/common`'s own diagnostic, the part that decides what a

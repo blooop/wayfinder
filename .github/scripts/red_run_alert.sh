@@ -24,9 +24,17 @@ title="Red run: ${WORKFLOW_NAME}"
 # tokenises, and "Red run: live" would find "Red run: live tests, take two".
 # The `--jq` filter is the real gh's own (embedded gojq), so no jq needs to be
 # installed on the runner.
-open_issue="$(gh issue list --repo "${REPO}" --state open --limit 100 \
-  --json number,title \
-  --jq ".[] | select(.title == \"${title}\") | .number" | head -n 1)"
+#
+# The author is matched as well, because this tracker is public: an issue that
+# somebody else opened under this title is not the summons, and adopting it
+# would leave the alert reporting into an issue its author can edit and close.
+#
+# gh lists newest first and stops at the limit, so the limit has to be one that
+# a long-lived summons cannot be pushed past by newer issues.
+open_issue="$(gh issue list --repo "${REPO}" --state open --limit 1000 \
+  --json number,title,author \
+  --jq ".[] | select(.author.login == \"app/github-actions\" and .title == \"${title}\") | .number" |
+  head -n 1)"
 
 # Red is defined by exclusion — everything that is not one of the three named
 # below — rather than as the single string `failure`. Three conclusions are not
@@ -53,7 +61,7 @@ if [ "${red}" = true ]; then
     gh issue create --repo "${REPO}" --title "${title}" \
       --body "A non-blocking run of \`${WORKFLOW_NAME}\` went red: ${RUN_URL}
 
-Nothing blocks on this leg, so this issue is the summons. It is updated (not duplicated) while the leg stays red, and closes itself on the next green run of the same class. Filed by \`.github/workflows/red-run-alert.yml\` (#190)."
+Nothing blocks on this leg, so this issue is the summons. It is updated (not duplicated) while the leg stays red, and closes itself on the next green run that the alert counts: a \`live\` run on \`main\`, or a scheduled \`devlaunch contract\` run. A contract run started by hand does not close it, because only the scheduled run takes the newest devlaunch. If the cause is fixed sooner, close this issue by hand. Filed by \`.github/workflows/red-run-alert.yml\` (#190)."
   else
     gh issue comment "${open_issue}" --repo "${REPO}" \
       --body "Still red: ${RUN_URL}"
