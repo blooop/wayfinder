@@ -1,84 +1,83 @@
-//! Integration test for the fetch layer against the real tracker: fetches one
-//! of blooop/wayfinder's live maps through `gh api graphql`. Needs network
-//! and an authenticated `gh`.
+//! Integration test for the fetch layer against the real tracker: fetches every
+//! open map of blooop/wayfinder through `gh api graphql`. Needs network and an
+//! authenticated `gh`.
 //!
-//! The map is **looked up, not named** (see `common`), so no assertion below
-//! names a ticket. They do assume a *mature* map — seven tickets, some closed,
-//! some blocking edges — which is why the lookup takes the oldest open one
-//! rather than any open one.
+//! No assertion below names a ticket or counts on one being there. What `wf`
+//! fetched is compared with GitHub's own REST answer about the same map (see
+//! `common`), so the tracker can hold anything, including nothing.
 
-use wf::model::{Status, TicketType};
+use wf::model::Status;
 
 mod common;
 
 #[tokio::test]
 #[ignore = "live: needs network + an authenticated gh"]
-async fn fetches_the_live_wayfinder_map() {
-    let map_id = common::a_live_map().await;
-    let map = wf::fetch::fetch_map(&map_id)
-        .await
-        .unwrap_or_else(|e| panic!("live fetch of {map_id:?}: {e:#}"));
+async fn fetches_every_live_map_as_github_describes_it() {
+    let mut compared = Vec::new();
+    for id in common::open_maps().await.keys() {
+        let facts = common::agree(&format!("the tickets of {id:?}"), || async {
+            let github = common::github_facts(id).await;
+            let map = wf::fetch::fetch_map(id)
+                .await
+                .unwrap_or_else(|e| panic!("live fetch of {id:?}: {e:#}"));
 
-    // Not the `Map:` title convention: nothing enforces it — issue #67 carries
-    // `wayfinder:map` without it — and the fixture no longer knows which map it
-    // has. That an issue is a map at all is checked where it can be: `fetch_map`
-    // refuses anything that is not an open `wayfinder:map` (#28).
-    assert!(
-        map.map_title().is_some_and(|t| !t.is_empty()),
-        "the map issue's title must come back"
-    );
-    assert!(
-        map.tickets.len() >= 7,
-        "expected the real map's tickets, got {}",
-        map.tickets.len()
-    );
+            // Not the `Map:` title convention: nothing enforces it — issue #67
+            // carries `wayfinder:map` without it. That an issue is a map at all
+            // is checked where it can be: `fetch_map` refuses anything that is
+            // not an open `wayfinder:map` (#28).
+            assert!(
+                map.map_title().is_some_and(|t| !t.is_empty()),
+                "the map issue's title must come back"
+            );
 
-    // Ticket numbers are unique and sorted.
-    let numbers: Vec<u64> = map.tickets.iter().map(|t| t.number).collect();
-    let mut sorted = numbers.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(numbers, sorted);
+            // The cluster sort key, proven against the real API: a fixture can
+            // only show that *some* timestamp parses, and the thing that can
+            // actually go wrong is the live `updatedAt` selection or its format
+            // — either of which would silently demote every map to "activity
+            // unknown".
+            assert!(
+                map.last_activity.is_some(),
+                "the live map issue's updatedAt must parse into an Activity"
+            );
 
-    // The cluster sort key, proven against the real API: a fixture can only
-    // show that *some* timestamp parses, and the thing that can actually go
-    // wrong is the live `updatedAt` selection or its format — either of which
-    // would silently demote every map to "activity unknown".
-    assert!(
-        map.last_activity.is_some(),
-        "the live map issue's updatedAt must parse into an Activity"
-    );
+            // Ticket numbers are unique and sorted.
+            let numbers: Vec<u64> = map.tickets.iter().map(|t| t.number).collect();
+            assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
 
-    // A map's charted decisions are closed tickets — DONE must be non-empty.
-    assert!(
-        map.tickets.iter().any(|t| t.status == Status::Done),
-        "the live map has closed tickets; none classified as done"
-    );
+            // A map longer than one page is cut, and must say so. Which hundred
+            // GitHub served is its own business, so there both sides are held
+            // to the tickets that did arrive.
+            assert_eq!(
+                map.truncated,
+                github.len() > common::TICKET_PAGE,
+                "a read of {id:?} is partial exactly when it outgrows one page"
+            );
+            let wf = common::facts_of(&map);
+            let github = if map.truncated {
+                assert_eq!(wf.len(), common::TICKET_PAGE);
+                github
+                    .into_iter()
+                    .filter(|(number, _)| wf.contains_key(number))
+                    .collect()
+            } else {
+                github
+            };
+            (github, wf)
+        })
+        .await;
+        compared.extend(facts.into_values());
+    }
 
-    // #50: the full edge set survives the parse. A map's tickets are chained by
-    // blocking edges and the early ones close, so if closed blockers were still
-    // being discarded the whole DAG would come back empty.
-    assert!(
-        map.tickets.iter().any(|t| !t.blocked_by.is_empty()),
-        "the live map's blocking edges must survive their blockers closing"
-    );
-
-    // #19's addition: the `labels` selection is accepted by the real API and
-    // every ticket's `wayfinder:*` type comes back parsed. A query GitHub
-    // silently dropped labels from shows up here as Untyped. Which *specific*
-    // label maps to which type is fixture-tested in `model::tests`, so this
-    // does not also demand that the live map happen to mix types.
-    assert!(
-        map.tickets
-            .iter()
-            .all(|t| t.ticket_type != TicketType::Untyped),
-        "every ticket on a map is labelled: {:?}",
-        map.tickets
-            .iter()
-            .filter(|t| t.ticket_type == TicketType::Untyped)
-            .map(|t| t.number)
-            .collect::<Vec<_>>()
-    );
+    // The equality above covers all of these at once: no ticket dropped, closed
+    // ones done, the full edge set surviving its blockers closing (#50), and
+    // the `labels` selection coming back parsed (#19). Each only bites where
+    // the tracker has a case of it, so a run without one says so.
+    if !compared.iter().any(|t| t.closed) {
+        common::not_exercised("closed tickets: no open map has one");
+    }
+    if !compared.iter().any(|t| !t.blocked_by.is_empty()) {
+        common::not_exercised("blocking edges: no open map has one");
+    }
 
     // The old `#17 is blocked only by #13, so it is Blocked while #13 is open`
     // case is **not** carried over, and not because it was hard to generalise.
@@ -143,8 +142,8 @@ async fn reads_the_live_inbox() {
         }
         // A map is an open issue with nobody assigned, so `no:assignee` finds
         // every map in every repo asked about. Live proof that the label drop
-        // works, since this repo always has an open map: without it every
-        // cluster header would also be a row of the inbox below it.
+        // works whenever this repo has an open map: without it every cluster
+        // header would also be a row of the inbox below it.
         let maps = wf::fetch::find_maps(&[common::THIS_REPO.to_string()])
             .await
             .expect("the map search answers");

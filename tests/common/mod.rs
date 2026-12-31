@@ -7,6 +7,14 @@
 //! they test. `fetch_map` refusing a closed map is *correct* (#28: a moved or
 //! finished map must render nothing rather than the wrong issue), so the
 //! failure was the fixture's fault, not the code's.
+//!
+//! **Never assert what the tracker holds, either.** The next version of this
+//! fixture took the lowest-numbered open map and assumed it was a mature one,
+//! with at least seven tickets on it. That held until the mature maps were all
+//! finished and the lowest open one had two, and then every run was red with
+//! nothing wrong in `wf`. So GitHub is asked twice instead: once by `wf`, and
+//! once here, over REST endpoints and a parse that share no code with
+//! `wf::fetch`. The tests compare the two answers, whatever they are.
 
 // Each including binary uses a different part of this module, and dead-code
 // analysis runs per binary — so anything used by only one of them would warn
@@ -14,12 +22,24 @@
 // module by consumer, which is more files than the problem is worth.
 #![allow(dead_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
+use std::future::Future;
+use std::io::Write;
 use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
 
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
 use tokio::sync::OnceCell;
-use wf::model::MapId;
+use wf::model::{Cluster, MapId, Status, TicketType};
 
 pub const THIS_REPO: &str = "blooop/wayfinder";
+
+/// The most sub-issues `wf` reads off one map. Past it the read is partial by
+/// design and `Cluster::truncated` says so, so there is no equality to assert.
+pub const TICKET_PAGE: usize = 100;
 
 /// Looked up once per test binary. The lookup is a ~2.5 s `gh api
 /// search/issues`, and four tests in `live_streaming_startup` want the same
@@ -27,35 +47,175 @@ pub const THIS_REPO: &str = "blooop/wayfinder";
 /// enough contention to push the warm-start timing assertion in that file past
 /// its budget about half the time. One search per binary, and the tests are
 /// measuring what they claim to measure again.
-static LIVE_MAP: OnceCell<MapId> = OnceCell::const_new();
+static OPEN_MAPS: OnceCell<BTreeMap<MapId, usize>> = OnceCell::const_new();
 
-/// This repo's lowest-numbered open map, looked up live.
-///
-/// Lowest-numbered rather than arbitrary because a newly charted map is always
-/// the highest-numbered one: picking the lowest means the fixture only moves
-/// when a *mature* map is finished, and the next one along has years of
-/// tickets on it too.
-///
-/// What this asks of the tracker, stated rather than implied — the callers
-/// assert against whatever comes back, so these are real preconditions:
-/// `blooop/wayfinder` has **more than one** open map (`live_discovery`,
-/// `live_streaming_startup`), and the lowest-numbered one has at least seven
-/// tickets, at least one closed, at least one blocking edge, and no ticket
-/// missing its `wayfinder:*` label. Every open map satisfies that today, and a
-/// map is charted long before it is worked, so a freshly charted one cannot
-/// become the fixture while any older map is still open.
-pub async fn a_live_map() -> MapId {
-    LIVE_MAP
+/// Every open map on this repo and how many tickets GitHub says it has — from
+/// the REST issue list, and already agreed with `wf`'s own search.
+pub async fn open_maps() -> &'static BTreeMap<MapId, usize> {
+    OPEN_MAPS
         .get_or_init(|| async {
-            let maps = wf::fetch::find_maps(&[THIS_REPO.to_string()])
-                .await
-                .unwrap_or_else(|e| panic!("{}", search_failed(&format!("{e:#}"))));
-            maps.into_iter()
-                .min_by_key(|id| id.number)
-                .unwrap_or_else(|| panic!("{}", nothing_found()))
+            agree("the open maps", || async {
+                let found = wf::fetch::find_maps(&[THIS_REPO.to_string()])
+                    .await
+                    .unwrap_or_else(|e| panic!("{}", search_failed(&format!("{e:#}"))));
+                (github_open_maps().await.into_keys().collect(), found)
+            })
+            .await;
+            github_open_maps().await
         })
         .await
-        .clone()
+}
+
+/// The open map with the most tickets, and that count. `None` when the repo has
+/// no open map: a tracker with everything finished is a valid tracker, and the
+/// caller has nothing to fetch.
+///
+/// The fullest rather than the oldest, because what these tests can catch is
+/// bounded by what is on the map they are given.
+pub async fn a_live_map() -> Option<(MapId, usize)> {
+    let fullest = open_maps().await.iter().max_by_key(|(_, count)| **count);
+    if fullest.is_none() {
+        not_exercised("fetching a map: this repo has no open one");
+    }
+    fullest.map(|(id, count)| (id.clone(), *count))
+}
+
+/// What a ticket is to these tests: the facts `wf` and GitHub must agree on.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Facts {
+    pub closed: bool,
+    pub ticket_type: TicketType,
+    pub blocked_by: BTreeSet<u64>,
+}
+
+/// A fetched map, reduced to the facts under comparison.
+pub fn facts_of(map: &Cluster) -> BTreeMap<u64, Facts> {
+    map.tickets
+        .iter()
+        .map(|t| {
+            let facts = Facts {
+                closed: t.status == Status::Done,
+                ticket_type: t.ticket_type,
+                blocked_by: t.blocked_by.iter().copied().collect(),
+            };
+            (t.number, facts)
+        })
+        .collect()
+}
+
+/// The same facts about the same map, by GitHub's REST answer.
+pub async fn github_facts(id: &MapId) -> BTreeMap<u64, Facts> {
+    let base = format!("repos/{}/issues", id.repo);
+    let mut facts = BTreeMap::new();
+    let tickets: Vec<RestIssue> =
+        rest(&format!("{base}/{}/sub_issues?per_page=100", id.number)).await;
+    for ticket in tickets {
+        let blockers: Vec<RestIssue> = rest(&format!(
+            "{base}/{}/dependencies/blocked_by?per_page=100",
+            ticket.number
+        ))
+        .await;
+        facts.insert(
+            ticket.number,
+            Facts {
+                closed: ticket.state == "closed",
+                // `wf`'s own label table, on labels it did not read. Which
+                // label means which type is fixture-tested in `model::tests`;
+                // that the labels arrive at all is what only a live run shows.
+                ticket_type: TicketType::from_labels(ticket.labels.iter().map(|l| l.name.as_str())),
+                blocked_by: blockers.iter().map(|b| b.number).collect(),
+            },
+        );
+    }
+    facts
+}
+
+/// Assert that GitHub's answer and `wf`'s are equal, `read` returning them in
+/// that order, and hand back the agreed one.
+///
+/// Two reads are not one instant, and the search index trails the issues it
+/// indexes: a merge that closes a ticket also starts this workflow. So a
+/// disagreement is read again before it is believed. That forgives a tracker
+/// in motion and nothing else — a `wf` that drops a ticket drops it every time.
+pub async fn agree<T, F>(what: &str, mut read: impl FnMut() -> F) -> T
+where
+    T: Debug + PartialEq,
+    F: Future<Output = (T, T)>,
+{
+    for _ in 0..3 {
+        let (github, wf) = read().await;
+        if github == wf {
+            return wf;
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+    let (github, wf) = read().await;
+    assert_eq!(github, wf, "{what}: GitHub says left, wf says right");
+    wf
+}
+
+/// Say that a claim had nothing to be tested on today. The run stays green,
+/// because an empty tracker is not a defect, but not silently.
+///
+/// Written to stderr directly, since libtest swallows what `eprintln!` prints
+/// from a test that passes; `::warning::` makes Actions annotate the run.
+pub fn not_exercised(what: &str) {
+    let _ = writeln!(std::io::stderr(), "::warning::not exercised: {what}");
+}
+
+#[derive(Deserialize)]
+struct RestIssue {
+    number: u64,
+    state: String,
+    labels: Vec<RestLabel>,
+    /// Present on a pull request, which the REST issue list also returns.
+    pull_request: Option<serde_json::Value>,
+    sub_issues_summary: Option<RestSummary>,
+}
+
+#[derive(Deserialize)]
+struct RestLabel {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RestSummary {
+    total: usize,
+}
+
+async fn github_open_maps() -> BTreeMap<MapId, usize> {
+    // The label spelled out, not `wf::fetch::MAP_LABEL`: borrowing the constant
+    // would let a wrong one agree with itself.
+    let path = format!("repos/{THIS_REPO}/issues?labels=wayfinder:map&state=open&per_page=100");
+    let issues: Vec<RestIssue> = rest(&path).await;
+    issues
+        .into_iter()
+        .filter(|issue| issue.pull_request.is_none())
+        .map(|issue| {
+            let count = issue.sub_issues_summary.map_or(0, |s| s.total);
+            (MapId::new(THIS_REPO, issue.number), count)
+        })
+        .collect()
+}
+
+/// Every item of a paginated REST list.
+async fn rest<T: DeserializeOwned>(path: &str) -> Vec<T> {
+    let output = tokio::process::Command::new("gh")
+        .args(["api", "--paginate", "--jq", ".[]", path])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("run `gh`");
+    assert!(
+        output.status.success(),
+        "{}",
+        rest_failed(path, String::from_utf8_lossy(&output.stderr).trim())
+    );
+    serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|e| panic!("unexpected answer from `gh api {path}`: {e}"))
 }
 
 /// The panic message for a failed map search — with the reason it fails for
@@ -80,21 +240,19 @@ pub fn search_failed(err: &str) -> String {
     }
 }
 
-/// The panic message for a search that *succeeded* and found nothing.
+/// The panic message for a failed read on GitHub's side of the comparison.
 ///
-/// Separate from [`search_failed`] because the cause is different and so is
-/// the fix: `find_maps` returns an empty set rather than an error when the
-/// token is valid but cannot see this repo — a fine-grained PAT without access
-/// to it, or a `GITHUB_TOKEN` scoped to another repository. Blaming the
-/// tracker for having no maps would send somebody looking in exactly the wrong
-/// place.
-fn nothing_found() -> String {
-    let mut msg = format!("the map search found no open `wayfinder:map` issue on {THIS_REPO}");
+/// Separate from [`search_failed`] because the likely cause is different and so
+/// is the fix: by the time this runs `wf`'s own search has answered, and a
+/// search answers with an empty set rather than an error when the token is
+/// valid but cannot see this repo. The REST read is where that turns into a
+/// refusal, so this is where to say it.
+fn rest_failed(path: &str, err: &str) -> String {
+    let mut msg = format!("`gh api {path}` failed: {err}");
     if has_token() {
         msg.push_str(
-            ". A token is set, so if the tracker does have open maps this is most likely \
-             a token that cannot see this repository — a fine-grained PAT without access \
-             to it, or a GITHUB_TOKEN scoped elsewhere.",
+            "\n\nA token is set, so this may be a token that cannot see this repository — \
+             a fine-grained PAT without access to it, or a GITHUB_TOKEN scoped elsewhere.",
         );
     }
     msg

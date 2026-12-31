@@ -11,7 +11,7 @@ use wf::projects::{discover_checkout, ProjectsCache};
 mod common;
 
 #[tokio::test]
-#[ignore = "live: needs network, gh, and a blooop/wayfinder checkout with >1 open map"]
+#[ignore = "live: needs network, gh, and a blooop/wayfinder checkout"]
 async fn registering_this_checkout_finds_and_fetches_its_map() {
     // Discover: this checkout's toplevel and origin-derived slug.
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -42,33 +42,30 @@ async fn registering_this_checkout_finds_and_fetches_its_map() {
     std::fs::remove_dir_all(cache_file.parent().unwrap()).ok();
 
     // Detect: one label search across the cached remotes finds every open map
-    // (#50) — this repo keeps several open at once, and all of them must
-    // survive rather than only the lowest-numbered.
+    // (#50) — a repo can keep several open at once, and all of them must
+    // survive rather than only the lowest-numbered. Which ones those are is
+    // GitHub's to say and not this file's: pinning map #1 outlived the map, and
+    // demanding "more than one" would only wait for the tracker to finish them.
+    let github = common::open_maps().await;
     let maps = wf::fetch::find_maps(&reloaded.repos())
         .await
         .unwrap_or_else(|e| panic!("{}", common::search_failed(&format!("{e:#}"))));
-    //
-    // Which maps those are is deliberately not asserted: pinning this to map
-    // #1 outlived the map itself, and a test that fails when a map reaches its
-    // destination is testing the tracker's contents rather than the search.
-    assert!(
-        maps.iter().filter(|id| id.repo == slug).count() > 1,
-        "every open map must be found, not one per repo; found {maps:?}"
+    assert_eq!(
+        maps,
+        github.keys().cloned().collect(),
+        "every open map must be found, not one per repo"
     );
-    let map_id = maps
-        .iter()
-        .filter(|id| id.repo == slug)
-        .min_by_key(|id| id.number)
-        .expect("the search just found this repo's maps")
-        .clone();
+    if maps.len() < 2 {
+        common::not_exercised("several open maps on one repo: fewer than two are open");
+    }
 
-    // Render-ready: the discovered map fetches with real tickets.
+    // Render-ready: the discovered map fetches, with every ticket GitHub counts
+    // on it. What each ticket says is `live_fetch`'s.
+    let Some((map_id, tickets)) = common::a_live_map().await else {
+        return;
+    };
     let map = wf::fetch::fetch_map(&map_id)
         .await
         .unwrap_or_else(|e| panic!("fetch the discovered map {map_id:?}: {e:#}"));
-    assert!(
-        map.tickets.len() >= 7,
-        "expected the real map's tickets, got {}",
-        map.tickets.len()
-    );
+    assert_eq!(map.tickets.len(), tickets.min(common::TICKET_PAGE));
 }
